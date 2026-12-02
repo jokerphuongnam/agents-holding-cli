@@ -9,7 +9,7 @@ isco() { [ -d "$HOME/.config/agents-holding/state/$1" ] || grep -q "\"company\":
 n=$#; i=0; while [ $i -lt $n ]; do x="$1"; shift; i=$((i+1)); case "$x" in @?*) if isco "${x#@}"; then set -- "$@" --company "${x#@}"; else set -- "$@" "$x"; fi ;; *) set -- "$@" "$x" ;; esac; done
 usage() { cat <<'USAGE'
 usage: holding <noun> <verb> [args]   (chat: /<noun> <verb> ...; no verb = list/show)
-  jira attach <KEY> <file...> | figma connect [--switch] | figma status | figma logout | figma export <url> [--out f.png] [--attach KEY] | atlassian connect [--switch] | atlassian status | atlassian logout | confluence page create|update <SPACE> "<title>" --file md [--attach png]
+  jira attach <KEY> <file...> [--account ID] | jira account add --account NAME | jira account list|status [NAME]|logout NAME | figma connect [--switch] | figma status | figma logout | figma export <url> [--out f.png] [--attach KEY] | atlassian connect [--account ID] | atlassian status [--account ID] | confluence page get|create|update <SPACE> "<title>" [--file md] [--attach png] [--account ID]
   codegraph list|detect|status|use <name>|clear   code-graph backend (per company; auto-detect + prism fallback)
   dependency add|list|update|remove <link>   skill-pack git deps (~/.agents-holding/packs; company stores a reference only)
   update            update the client: scripts, agent configs + sandbox profiles, slash commands, restart the Jira Listener (safe to rerun; chat: /holding update)
@@ -92,7 +92,7 @@ case "$noun" in
     ""|add|list|update|remove|consent|run|expose|help) exec node "$here/dependency.mjs" "${verb:-list}" "$@" ;;
     *) exec node "$here/dependency.mjs" "$verb" "$@" ;; esac ;;
   figma) case "$verb" in connect) exec node "$here/attach.mjs" figma-connect "$@" ;; status) exec node "$here/attach.mjs" figma-status ;; logout) exec node "$here/attach.mjs" figma-logout ;; export) exec node "$here/attach.mjs" figma-export "$@" ;; *) usage ;; esac ;;
-  atlassian) case "$verb" in connect) exec node "$here/attach.mjs" atlassian-connect "$@" ;; status) exec node "$here/attach.mjs" atlassian-status ;; logout) exec node "$here/attach.mjs" atlassian-logout ;; *) usage ;; esac ;;
+  atlassian) case "$verb" in connect) exec node "$here/attach.mjs" atlassian-connect "$@" ;; status) exec node "$here/attach.mjs" atlassian-status "$@" ;; logout) if [ "${1:-}" = --account ]; then shift; exec node "$here/jira-account.mjs" logout "$1"; else exec node "$here/attach.mjs" atlassian-logout "$@"; fi ;; *) usage ;; esac ;;
   confluence) case "$verb" in page) exec node "$here/attach.mjs" confluence-page "$@" ;; *) usage ;; esac ;;
   help|document|docs) exec node "$here/help.mjs" ${verb:+"$verb"} "$@" ;;
   -h|--help) echo "Run: holding help   (commands available for your key; holding help <group|command> for details)"; exec node "$here/help.mjs" ;;
@@ -187,9 +187,9 @@ case "$noun" in
       if [ $# -ge 2 ] && [[ "$1" == http* ]]; then exec bash "$here/jira-keychain-setup.sh" "$@"; fi
       exec node "$here/attach.mjs" jira-connect "$@" ;;
     status) exec node "$here/attach.mjs" jira-status ;;
-    account) case "${1:-list}" in
-      add|connect) exec node "$here/attach.mjs" atlassian-connect --switch ;;
-      list|status|logout) exec node "$here/jira-account.mjs" "${1:-list}" ;;
+    account) account_cmd="${1:-list}"; [ $# -gt 0 ] && shift; case "$account_cmd" in
+      add|connect) exec node "$here/attach.mjs" atlassian-connect --switch "$@" ;;
+      list|status|logout) exec node "$here/jira-account.mjs" "$account_cmd" "$@" ;;
       *) echo "usage: holding jira account add|list|status|logout" >&2; exit 2;; esac ;;
     logout) exec node "$here/attach.mjs" jira-logout ;;
     setup-workflow) exec bash "$here/jira-setup-workflow.sh" "$@" ;;
