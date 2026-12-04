@@ -937,8 +937,14 @@ async function leanRunInner(p, na, depth, vis) {
   const record = (kind, body) => mcp("record_artifact", { company, task: issue, kind, body: body || kind, role: "agent" }).catch((e) => log(`record ${kind} failed:`, e.message));
   const advance = async (from, to, art) => {
     for (let i = 0; i < 2; i++) {
-      try { const r = await mcp("advance", { company, task: issue, to_stage: to, listener_jira: true }); log(`lean: ${issue} ${from} -> ${r.stage}`);
-        await jiraOps(issue); // move the card NOW, before the next stage's work starts (the board shows what is actually happening)
+      try { const r = await mcp("advance", { company, task: issue, to_stage: to, listener_jira: true });
+        const synced = await jiraOps(issue);
+        if (listenerJira && !dryJira && (!synced || !(await jiraAtStage(issue, to)))) {
+          try { await mcp("hold_transition", { company, task: issue, stage: to, reason: "Jira transition did not read back at target status" }); }
+          catch (e) { log(`lean: ${issue} transition retry state failed: ${e.message}`); }
+          throw new Error(`JIRA_TRANSITION_UNVERIFIED: ${issue} did not read back in ${to}; stage is held for retry`);
+        }
+        log(`lean: ${issue} ${from} -> ${r.stage}`);
         if (jira && r.stage !== "done") { const role = L.stageRole(na, r.stage, { developer: L.loadPlan(st, issue).developer }); if (role && vis.staffRole !== role) { vis.staffRole = role; await jira.staffLabel(issue, role, L.loadAgentCfg(homedir(), company).staff?.[role]?.jira_user || null).then(async (acct) => { if (!acct) return null; const cur = await jira.meta(issue).catch(() => null); if (cur?.assignee?.accountId === acct) return null; return mcp("set_task_assignee", { company, task: issue, account: acct }).catch((e) => log("persist assignee failed:", e.message)); }).catch((e) => log("Jira staff label failed:", e.message)); } } // staff:<id> = owner of the stage just entered
         X.ckptSave(st, issue, { stage: r.stage, done: [] });
         vis.gates ??= new Set();
@@ -1041,7 +1047,7 @@ async function leanRunInner(p, na, depth, vis) {
       const squashTargets = Array.isArray(runSettings.squash_targets) ? runSettings.squash_targets : [runSettings.squash_target ?? "develop"];
       const squashTarget = squashTargets.some((x) => String(x).toLowerCase() === String(steps.mergeBase ?? "").toLowerCase());
       const squashExclude = Array.isArray(runSettings.squash_only_not_in) ? runSettings.squash_only_not_in : (runSettings.squash_only_not_in ? [runSettings.squash_only_not_in] : []);
-      const h = L.gitHost(repo, { ...steps, squash: steps.squash || (runSettings.squash_merge === true && squashTarget), squashOnlyNotIn: squashExclude, excludeMergeCommits: runSettings.squash_exclude_merge_commits === true, autoPr: !!na.auto_pr && runSettings.auto_pr !== false && !dryJira, branch, title: `${issue}: ${iss.summary}`.slice(0, 120), body: `${r?.summary ?? ""}
+      const h = L.gitHost(repo, { ...steps, squash: steps.merge || steps.squash || (runSettings.squash_merge === true && squashTarget), squashOnlyNotIn: squashExclude, excludeMergeCommits: runSettings.squash_exclude_merge_commits === true, autoPr: !!na.auto_pr && runSettings.auto_pr !== false && !dryJira, branch, title: `${issue}: ${iss.summary}`.slice(0, 120), body: `${r?.summary ?? ""}
 
 Jira: ${issue}` });
       if (steps.open || steps.merge) log(`lean git host (${na.auto_pr ? "auto_pr ON" : "auto_pr OFF"}${dryJira ? ", dry: no push" : ""}): ${h.msg.join("; ")}`); return h; };
@@ -1490,8 +1496,9 @@ async function jiraOps(issue) {
   // Jira mirroring must still be attempted when the legacy/local credential is
   // unavailable: atlassianToken() may have a separate OAuth account.  The old
   // early return made the internal flow advance while Jira stayed stale.
-  if (!listenerJira) return log(`JIRA: mirror skipped for ${issue}; Jira REST API unavailable`);
-  let ops = []; try { ops = (await mcp("jira_ops", { company, issue })).ops; } catch (e) { return log("jira_ops failed:", e.message); }
+  if (!listenerJira) { log(`JIRA: mirror skipped for ${issue}; Jira REST API unavailable`); return false; }
+  let ops = []; try { ops = (await mcp("jira_ops", { company, issue })).ops; } catch (e) { log("jira_ops failed:", e.message); return false; }
+  let ok = true;
   for (const o of ops) {
     if (dryJira) { log(`JIRA (dry): ${o.notice ? `comment ${o.issue} "${o.notice}"; ` : ""}transition ${o.issue} -> ${o.to_names.join(" | ")} (else comment "${o.fallback_comment}")`); continue; }
     try {
@@ -1503,7 +1510,7 @@ async function jiraOps(issue) {
         const tok = L.jiraToken(jiraCfg); if (!tok) throw new Error("no Jira token (holding jira connect)");
         authHdr = "Basic " + Buffer.from(`${jiraCfg.email}:${tok}`).toString("base64");
         base = `${jiraCfg.site.replace(/\/$/, "")}/rest/api/3`;
-      } else { log(`JIRA: not connected; cannot move ${o.issue} (holding jira connect)`); continue; }
+      } else { log(`JIRA: not connected; cannot move ${o.issue} (holding jira connect)`); ok = false; continue; }
       const api = async (m, path, body) => { const url = `${base}/issue/${encodeURIComponent(o.issue)}${path}`;
         let r = await fetch(url, { method: m, headers: { Authorization: authHdr, "Content-Type": "application/json", Accept: "application/json" }, body: body && JSON.stringify(body) });
         if ((r.status === 401 || r.status === 403) && typeof A?.refreshAuth === "function") {
@@ -1522,10 +1529,19 @@ async function jiraOps(issue) {
       if (o.notice) await api("POST", "/comment", adf(o.notice));
       const tr = (await (await api("GET", "/transitions")).json()).transitions ?? [];
       const hit = o.to_names.map((n) => tr.find((t) => t.to?.name?.toLowerCase() === n.toLowerCase())).find(Boolean);
-      if (hit) { const r = await api("POST", "/transitions", { transition: { id: hit.id } }); log(`JIRA: moved ${o.issue} -> ${hit.to.name} (${r.status})`); }
-      else { await api("POST", "/comment", adf(o.fallback_comment)); log(`JIRA: no transition to ${o.to_names.join("|")} for ${o.issue}; commented stage. Manual move needed.`); }
+      if (hit) {
+        await api("POST", "/transitions", { transition: { id: hit.id } });
+        const verify = await api("GET", "?fields=status");
+        const actual = (await verify.json())?.fields?.status?.name ?? "";
+        if (!o.to_names.some((name) => name.toLowerCase() === actual.toLowerCase())) throw new Error(`JIRA_TRANSITION_UNVERIFIED (requested ${hit.to.name}; read back ${actual || "unknown"})`);
+        log(`JIRA: moved ${o.issue} -> ${actual} (verified by read-back)`);
+      }
+      else { await api("POST", "/comment", adf(o.fallback_comment)); log(`JIRA: no transition to ${o.to_names.join("|")} for ${o.issue}; commented stage. Manual move needed.`); ok = false; }
     } catch (e) {
+      ok = false;
       log(`JIRA op failed for ${o.issue}:`, e.message);
+      try { await mcp("inbox_post", { company, issue: o.issue, kind: "blocked", need: "retry Jira workflow transition", body: `Jira did not confirm the workflow status. ${e.message}. The transition remains pending and will be retried.` }); }
+      catch (notify) { log("Jira transition retry inbox failed:", notify.message); }
       if (/JIRA_AUTH_EXPIRED/.test(String(e?.message))) {
         const guidance = `Jira authorization expired or was rejected. Run \`holding jira connect --switch\` to refresh OAuth, then \`holding listener restart\`. The task is paused safely until Jira access is restored.`;
         try { await mcp("inbox_post", { company, issue: o.issue, kind: "blocked", need: "refresh Jira authorization", body: guidance }); } catch (notify) { log("JIRA auth guidance inbox failed:", notify.message); }
@@ -1533,6 +1549,25 @@ async function jiraOps(issue) {
       }
     }
   }
+  return ok;
+}
+
+async function jiraAtStage(issue, stage) {
+  try {
+    const { atlassianToken } = await import("./attach.mjs"); const A = await atlassianToken();
+    let auth = null, base = null;
+    if (A?.jira) { auth = A.auth(); base = A.jira; }
+    else if (jiraCfg) { const token = L.jiraToken(jiraCfg); if (!token) return false; auth = "Basic " + Buffer.from(`${jiraCfg.email}:${token}`).toString("base64"); base = `${jiraCfg.site.replace(/\/$/, "")}/rest/api/3`; }
+    else return false;
+    const url = `${base}/issue/${encodeURIComponent(issue)}?fields=status`;
+    let response = await fetch(url, { headers: { Authorization: auth, Accept: "application/json" } });
+    if ((response.status === 401 || response.status === 403) && typeof A?.refreshAuth === "function") { await A.refreshAuth(); response = await fetch(url, { headers: { Authorization: A.auth(), Accept: "application/json" } }); }
+    if (!response.ok) return false;
+    const actual = String((await response.json())?.fields?.status?.name ?? "").trim().toLowerCase();
+    const ops = (await mcp("jira_ops", { company, issue })).ops ?? [];
+    const pending = ops.find((op) => op.stage === stage);
+    return actual === L.stageTitle(stage).toLowerCase() || actual === String(stage).replaceAll("_", " ").toLowerCase() || pending?.to_names?.some((name) => String(name).trim().toLowerCase() === actual);
+  } catch (e) { log(`JIRA stage read-back failed for ${issue}:`, e.message); return false; }
 }
 
 // Headless grok must never block on an approval prompt: auto-approve, and also explicitly allow every
