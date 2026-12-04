@@ -24,6 +24,8 @@ const durableStart = listener.indexOf('kind: "dispatch", body: JSON.stringify(di
 const staffStart = listener.indexOf("await leanRun(p, na, depth)");
 assert.ok(durableStart >= 0 && durableStart < staffStart, "server-side running dispatch is persisted before staff starts");
 assert.match(listener, /terminal_session_id: terminal\.session_id[\s\S]{0,180}terminal_job_id: ev\.job_id/);
+const terminalCli = readFileSync(new URL("../full/client/scripts/terminal.mjs", import.meta.url), "utf8");
+assert.match(terminalCli, /await dispatchTerminal\(s, command\)/, "manual terminal dispatch uses the same serialized/reusable PTY path");
 
 const env = { HOME: "/tmp/agents-holding-provider-test", AH_AGENT: "" };
 const global = { default: { provider: "grok", model: "grok-default" }, staff: { "comm-objc-engineer": { provider: "grok", model: "grok-stale" } } };

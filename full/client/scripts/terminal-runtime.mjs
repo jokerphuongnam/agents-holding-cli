@@ -4,6 +4,7 @@ import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createConnection } from "node:net";
+import { createHash } from "node:crypto";
 
 const dir = join(homedir(), ".config/agents-holding/terminal-sessions");
 const timeMs = (v) => {
@@ -42,7 +43,7 @@ function normalizeCommand(command, repo) {
  * works across listener processes; a module-local promise map cannot coalesce
  * Jira events handled by separate processes. */
 async function waitForJob(session, jobId, command, timeoutMs = 0) {
-  if (!/^job-[a-f0-9]+$/i.test(String(jobId ?? "")) || !/^term-[a-f0-9]+$/i.test(String(session?.session_id ?? "")))
+  if (!/^job-[a-f0-9]{20,}$/i.test(String(jobId ?? "")) || !/^term-[a-f0-9]{24}$/i.test(String(session?.session_id ?? "")))
     return { status: "blocked", reason: "terminal returned an invalid active-job identifier" };
   const transcriptPath = join(dir, "logs", `${session.session_id}-${jobId}.log`);
   const started = Date.now();
@@ -53,9 +54,10 @@ async function waitForJob(session, jobId, command, timeoutMs = 0) {
       const matches = [...transcript.matchAll(/__AH_DONE_[A-Za-z0-9_-]+__:(-?\d+)/g)];
       if (matches.length) {
         const latest = sessions()[session.session_id] ?? session;
-        return { status: "completed", session_id: session.session_id, job_id: jobId, command,
+        return { event: "completion", status: "completed", session_id: session.session_id, job_id: jobId, command,
           cwd: latest.repo ?? session.repo, repo: latest.repo ?? session.repo,
-          exit_code: Number(matches.at(-1)[1]), transcript };
+          exit_code: Number(matches.at(-1)[1]), transcript, stdout: transcript,
+          transcript_sha256: `sha256:${createHash("sha256").update(transcript).digest("hex")}`, reused: true };
       }
     }
     if (timeoutMs > 0 && Date.now() - started >= timeoutMs)
@@ -87,7 +89,8 @@ function dispatchTerminalNow(session, command, timeoutMs = 0) {
   return new Promise((resolve) => {
     if (!session?.socket || !session?.token) return resolve({ status: "blocked", reason: "registered terminal is unavailable" });
     const socket = createConnection(session.socket), chunks = [];
-    let completion = null, settled = false;
+    let completion = null, settled = false, pending = "";
+    let connected = false;
     const capturedOutput = () => {
       let output = chunks.join("");
       if (!completion) return output;
@@ -101,12 +104,23 @@ function dispatchTerminalNow(session, command, timeoutMs = 0) {
     const finish = (v) => { if (settled) return; settled = true; clearTimeout(timer); try { socket.destroy(); } catch {} resolve(v); };
     const timer = timeoutMs > 0 ? setTimeout(() => finish({ status: "blocked", reason: "terminal command timed out" }), timeoutMs) : null;
     socket.on("data", (b) => {
-      const raw = b.toString(); chunks.push(raw);
-      for (const line of raw.split("\n")) { try { const x = JSON.parse(line); if (x.event === "completion") completion = x; if (x.ok === false && /terminal (?:already running|is busy)/i.test(String(x.error ?? ""))) finish({ status: "busy", reason: x.error, active_job: x.active_job, active_command: x.active_command }); } catch {} }
+      const raw = b.toString("utf8"); chunks.push(raw); pending += raw;
+      let end;
+      while ((end = pending.indexOf("\n")) >= 0) {
+        const line = pending.slice(0, end).replace(/\r$/, ""); pending = pending.slice(end + 1);
+        let x; try { x = JSON.parse(line); } catch { continue; }
+        if (x.event === "completion") {
+          if (x.session_id !== session.session_id || x.command !== command || x.repo !== session.repo || x.cwd !== session.cwd)
+            return finish({ status: "blocked", reason: "terminal completion did not match the selected session, exact command, and registered repo", job_id: x.job_id });
+          completion = x;
+        }
+        if (x.ok === false && /terminal (?:already running|is busy)/i.test(String(x.error ?? "")))
+          return finish({ status: "busy", reason: x.error, active_job: x.active_job, active_command: x.active_command });
+      }
       if (completion) finish({ ...completion, transcript: capturedOutput() });
     });
-    socket.on("connect", () => socket.write(JSON.stringify({ op: "dispatch", token: session.token, command }) + "\n"));
-    socket.on("error", (e) => finish({ status: "blocked", reason: `terminal IPC disconnected: ${e.message}` }));
+    socket.on("connect", () => { connected = true; socket.write(JSON.stringify({ op: "dispatch", token: session.token, command }) + "\n"); });
+    socket.on("error", (e) => finish({ status: "blocked", retryable: !connected, reason: `terminal IPC ${connected ? "failed after connect" : "connection failed"}: ${e.message}` }));
     socket.on("close", () => finish(completion ?? { status: "blocked", reason: "terminal closed without completion" }));
   });
 }
@@ -123,8 +137,10 @@ export function dispatchTerminal(session, command, timeoutMs = 0) {
     // The PTY is the authority for cross-process work. On busy, wait for the
     // active job's transcript. Re-dispatch only after a *different* command
     // has finished; for the same command, reuse that one execution's result.
+    let connectAttempts = 0;
     for (;;) {
       const result = await dispatchTerminalNow(session, command, timeoutMs);
+      if (result.retryable && ++connectAttempts < 3) { await delay(250 * connectAttempts); continue; }
       if (result.status !== "busy") return result;
       if (!result.active_job) return { ...result, status: "blocked", reason: result.reason ?? "terminal is busy; active job id unavailable" };
       const activeCommand = result.active_command ?? "";
