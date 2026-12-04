@@ -5,8 +5,18 @@ import { tmpdir } from "node:os"; import { join } from "node:path";
 import * as S from "./subagent.mjs";
 import { leanGrokArgs } from "./lean.mjs";
 import { runBatch } from "./provider-run.mjs";
+import { strictCodexSchema } from "./providers/codex.mjs";
 let n = 0; const t = async (name, f) => { await f(); n++; console.log("ok", name); };
 const big = "x".repeat(500);
+await t("Codex strict schema requires every root and nested object property", () => {
+  const input = { type: "object", properties: { summary: { type: "string" }, items: { type: "array", items: { type: "object", properties: { steps: { type: "array", items: { type: "string" } }, tests: { type: "string" } }, required: ["steps"] } }, required: ["summary"] } };
+  const out = strictCodexSchema(input);
+  assert.deepEqual(out.required, ["summary", "items"]);
+  assert.equal(out.additionalProperties, false);
+  assert.deepEqual(out.properties.items.items.required, ["steps", "tests"]);
+  assert.equal(out.properties.items.items.additionalProperties, false);
+  assert.deepEqual(input.properties.items.items.required, ["steps"], "normalizing schema does not mutate caller input");
+});
 await t("1 slim: file contents -> path", () => { const r = S.slimBrief("Fix the bug\nsrc/app.ts\n```ts\n" + big + "\n```\nthanks", { cwd: "/r" });
   assert.ok(!r.text.includes(big)); assert.deepEqual(r.files, ["src/app.ts"]); assert.match(r.text, /file: src\/app\.ts/); });
 await t("1 slim: small snippets kept", () => assert.match(S.slimBrief("a.js\n```js\nx=1\n```").text, /x=1/));
