@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { implementationEvidence, terminalSessionEvidence, validatePtyExecutionEvidence, qcChecklist, workChecklist } from "../full/client/scripts/lean.mjs";
+import { implementationEvidence, terminalSessionEvidence, validatePtyExecutionEvidence, qcChecklist, workChecklist, runChecks, qcVerdict, qaOutputFailure } from "../full/client/scripts/lean.mjs";
 import { flattenStaffs, resolveAgent, staffRuntime } from "../full/client/scripts/agents.mjs";
 import { render } from "../full/client/scripts/providers/command.mjs";
 
@@ -12,6 +12,12 @@ for (const [name, r, sha, where] of [
   ["missing evidence", { summary: "changed" }, "abc123", ""],
 ]) assert.equal(implementationEvidence(r, sha, where, { require_tests: true }).ok, false, name);
 assert.equal(implementationEvidence(good, "abc123", "feature/X", { allow_no_commit: true }).ok, true, "explicit custom policy can alter commit requirement");
+assert.match(qaOutputFailure("./ci.sh: line 4: xcodebuild: command not found"), /QA execution invalid/);
+assert.equal(qaOutputFailure("all 24 tests passed"), null, "normal success output stays valid");
+const zeroMissingTool = runChecks("/repo", [{ name: "fake-check", cmd: "sh", args: ["-c", "echo 'xcodebuild: command not found'; exit 0"] }]);
+assert.equal(zeroMissingTool[0].exit_code, 0);
+assert.equal(zeroMissingTool[0].ok, false, "missing command with zero exit is not QC success");
+assert.equal(qcVerdict(null, zeroMissingTool).pass, false, "invalid QA invocation cannot pass the gate");
 
 const env = { HOME: "/tmp/agents-holding-provider-test", AH_AGENT: "" };
 const global = { default: { provider: "grok", model: "grok-default" }, staff: { "comm-objc-engineer": { provider: "grok", model: "grok-stale" } } };
