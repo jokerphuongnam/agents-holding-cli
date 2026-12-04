@@ -546,22 +546,28 @@ export function prSteps(na, seg) {
   const open = op || releaseGate || !!mg;
   return { open, openBase: op?.base ?? null, merge: !!mg, mergeBase: mg?.base ?? null,
     // Project/flow custom only. No template or target-branch default.
-    squash: mg?.squash === true || mg?.merge_strategy === "squash" };
+    squash: !!mg }; // all Holding merge actions squash
 }
-/** Push + PR + merge with the user's own git/gh login, only when the company opted in (auto_pr). Never forces. exec(cmd,args)->stdout|throws. */
+/** Reuse an existing branch PR, create only if absent, then squash idempotently. */
 export function gitHost(repo, o, exec = (c, a) => execFileSync(c, a, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()) {
   const r = { pushed: false, url: null, merged: false, msg: [] };
   if (!o.open && !o.merge) return r;
-  if (!o.autoPr) { r.msg.push(`auto PR is OFF for this company (/company set auto-pr on to enable): branch ${o.branch} stays local`); return r; }
-  try { exec("git", ["remote", "get-url", "origin"]); } catch { r.msg.push("auto PR ON but the repo has no git remote 'origin': add one, then retry"); return r; }
-  try { exec("git", ["push", "-u", "origin", o.branch]); r.pushed = true; } catch (e) { r.msg.push(`git push failed: ${String(e.message).split("\n")[0]}`); return r; }
-  try { exec("gh", ["auth", "status"]); } catch { r.msg.push(`pushed ${o.branch}; gh CLI missing or not logged in: run \`brew install gh && gh auth login\`, then the PR opens on the next run`); return r; }
-  try { r.url = exec("gh", ["pr", "view", o.branch, "--json", "url", "-q", ".url"]) || null; } catch {}
+  if (!o.autoPr && !o.merge) { r.msg.push(`auto PR is OFF for this company (/company set auto-pr on to enable): branch ${o.branch} stays local`); return r; }
+  try { exec("gh", ["auth", "status"]); } catch { r.msg.push(`GitHub CLI missing or not logged in: run \`brew install gh && gh auth login\`, then retry PR handling`); return r; }
+  const view = () => { try { const pr = JSON.parse(exec("gh", ["pr", "view", o.branch, "--json", "url,state,mergedAt,baseRefName,headRefName"])); return pr?.url ? pr : null; } catch { return null; } };
+  let pr = view();
+  if (pr) { r.url = pr.url; r.msg.push(`using existing PR ${r.url}`); }
+  if (pr && o.mergeBase && pr.baseRefName && pr.baseRefName.toLowerCase() !== String(o.mergeBase).toLowerCase()) { r.msg.push(`existing PR targets ${pr.baseRefName}, expected ${o.mergeBase}; refusing to merge the wrong base`); return r; }
+  if (pr?.state === "MERGED") { r.merged = true; r.msg.push(`PR already merged${pr.mergedAt ? ` at ${pr.mergedAt}` : ""}; no duplicate merge`); return r; }
+  let origin = null; try { origin = exec("git", ["remote", "get-url", "origin"]); } catch {}
+  if (!origin && !pr) { r.msg.push("cannot create PR: repo has no git remote 'origin'"); return r; }
+  if (origin) { try { exec("git", ["push", "-u", "origin", o.branch]); r.pushed = true; } catch (e) { r.msg.push(`git push failed: ${String(e.message).split("\n")[0]}`); return r; } }
+  else if (pr && o.merge) r.msg.push("no origin remote; using the existing PR without updating its branch");
   if (!r.url) {
     try { r.url = exec("gh", ["pr", "create", "--head", o.branch, ...(o.openBase ? ["--base", o.openBase] : []), "--title", o.title, "--body", o.body]).split("\n").filter(Boolean).at(-1); }
-    catch (e) { r.msg.push(`gh pr create failed: ${String(e.message).split("\n")[0]}`); return r; }
+    catch (e) { pr = view(); if (pr?.url) { r.url = pr.url; r.msg.push(`reused PR created concurrently ${r.url}`); } else { r.msg.push(`gh pr create failed: ${String(e.message).split("\n")[0]}`); return r; } }
   }
-  r.msg.push(`PR ${r.url}`);
+  if (!r.msg.some((m) => /PR /.test(m))) r.msg.push(`PR ${r.url}`);
   if (o.merge) {
     if (o.squash && o.squashOnlyNotIn?.length && String(o.mergeBase ?? "").toLowerCase() === "main") {
       try {
@@ -572,9 +578,8 @@ export function gitHost(repo, o, exec = (c, a) => execFileSync(c, a, { cwd: repo
         r.msg.push(`${pending} non-merge commit(s) outside ${refs}; squash merge eligible`);
       } catch (e) { r.msg.push(`cannot verify commits outside ${o.squashOnlyNotIn.join(",")}: ${String(e.message).split("\n")[0]}`); return r; }
     }
-    const mode = o.squash ? "--squash" : "--merge";
-    try { exec("gh", ["pr", "merge", o.branch, mode]); r.merged = true; r.msg.push(`merged into ${o.mergeBase ?? "base"}${o.squash ? " (squash)" : ""}`); }
-    catch (e) { r.msg.push(`merge NOT done (conflicts/checks?): ${String(e.message).split("\n")[0]}; not forced`); }
+    try { exec("gh", ["pr", "merge", r.url ?? o.branch, "--squash"]); r.merged = true; r.msg.push(`merged into ${o.mergeBase ?? "base"} (squash)`); }
+    catch (e) { const after = view(); if (after?.state === "MERGED") { r.merged = true; r.msg.push(`PR merged${after.mergedAt ? ` at ${after.mergedAt}` : ""}; no duplicate merge`); } else r.msg.push(`merge NOT done (conflicts/checks?): ${String(e.message).split("\n")[0]}; not forced`); }
   }
   return r;
 }
