@@ -654,7 +654,33 @@ async function run(p, depth = 0) {
   // missed Jira event.  Let the local runner continue from the reconciled
   // checkpoint even when the previous next_action response carried waiting.
   if ((na?.waiting || p.workflow_error) && p.event !== "manual" && !STATUS_RECOVERY_EVENTS.has(p.event)) { await announceWaiting(issue, na, p); log(`waiting ${issue}: ${na?.stage ?? "workflow-invalid"}`); return; }
-  if (lean && na) return leanRun(p, na, depth);
+  if (lean && na) {
+    const correlationId = p.correlation_id ?? randomUUID();
+    p = { ...p, correlation_id: correlationId };
+    const startedAt = new Date().toISOString();
+    const dispatch = { correlation_id: correlationId, status: "running", company, repo, issue, source_status: p.source_status ?? p.status ?? null,
+      stage: na.stage, owner_role: na.staff?.[na.stage]?.role ?? na.owner_role ?? null, terminal_session_id: null, terminal_job_id: null, started_at: startedAt };
+    const dispatchDir = L.stateDir(homedir(), company);
+    X.ckptSave(dispatchDir, issue, { dispatch });
+    log(`dispatch ${correlationId}: company=${company} repo=${repo} issue=${issue} stage=${na.stage} owner=${dispatch.owner_role ?? "unknown"} state=running`);
+    try {
+      await mcp("record_artifact", { company, task: issue, kind: "dispatch", body: JSON.stringify(dispatch), correlation_id: correlationId, role: dispatch.owner_role ?? "listener" });
+    } catch (e) {
+      const blocked = { ...dispatch, status: "blocked", error: `could not persist dispatch before staff start: ${e.message}`, finished_at: new Date().toISOString() };
+      X.ckptSave(dispatchDir, issue, { dispatch: blocked, running: false });
+      log(`dispatch ${correlationId} blocked before staff start: ${e.message}`);
+      return;
+    }
+    await leanRun(p, na, depth);
+    const ck = X.ckptLoad(dispatchDir, issue) ?? {}, current = ck.dispatch ?? dispatch;
+    const status = na.waiting || ck.qc_remediation_blocked || ck.workflow_blocked ? "blocked" : ck.failed ? "failed" : "passed";
+    const finished = { ...current, status, finished_at: new Date().toISOString(), error: ck.last_error ?? ck.failed ?? null };
+    X.ckptSave(dispatchDir, issue, { dispatch: finished });
+    await mcp("record_artifact", { company, task: issue, kind: "dispatch", body: JSON.stringify(finished), correlation_id: correlationId, role: dispatch.owner_role ?? "listener" })
+      .catch((e) => log(`dispatch ${correlationId} final state could not be persisted: ${e.message}`));
+    log(`dispatch ${correlationId}: state=${status}`);
+    return;
+  }
   const model = process.env.AH_MODEL || na?.model || null;
   const chainTxt = na?.chain?.length ? ` Chain these stages in this run: ${na.chain.map((c) => c.name).join(" -> ")}.` : "";
   const jiraTxt = dryJira
@@ -934,7 +960,7 @@ async function leanRunInner(p, na, depth, vis) {
     await comms(issue, t, kind);
   };
   if (na.waiting) return log(`lean: ${issue} waiting (${na.stage})`);
-  const record = (kind, body) => mcp("record_artifact", { company, task: issue, kind, body: body || kind, role: "agent" }).catch((e) => log(`record ${kind} failed:`, e.message));
+  const record = (kind, body) => mcp("record_artifact", { company, task: issue, kind, body: body || kind, correlation_id: p.correlation_id, role: "agent" }).catch((e) => log(`record ${kind} failed:`, e.message));
   const advance = async (from, to, art) => {
     for (let i = 0; i < 2; i++) {
       try { const r = await mcp("advance", { company, task: issue, to_stage: to, listener_jira: true });
@@ -1296,6 +1322,14 @@ Jira: ${issue}` });
                   else {
                     const timeoutSeconds = Number(spec.timeout_seconds ?? spec.timeout ?? 0);
                     const ev = await dispatchTerminal(terminal, command, timeoutSeconds > 0 ? timeoutSeconds * 1000 : 0);
+                    if (p.correlation_id) {
+                      const ck = X.ckptLoad(st, issue) ?? {}, previous = ck.dispatch ?? {};
+                      const dispatch = { ...previous, correlation_id: p.correlation_id, status: "running", terminal_session_id: terminal.session_id ?? null,
+                        terminal_job_id: ev.job_id ?? null, terminal_status: ev.status ?? "unknown", terminal_command: command, terminal_exit_code: ev.exit_code ?? null,
+                        terminal_completed_at: new Date().toISOString() };
+                      X.ckptSave(st, issue, { dispatch });
+                      await record("dispatch", JSON.stringify(dispatch));
+                    }
                     log(`QC terminal ${issue}: command=${command} status=${ev.status ?? "unknown"}${ev.exit_code !== undefined ? ` exit_code=${ev.exit_code}` : ""}${ev.reason ? ` reason=${ev.reason}` : ""}`);
                     const completed = ev.status === "completed";
                     const out = completed ? `stdout:\n${ev.stdout ?? ""}\nstderr:\n${ev.stderr ?? ""}`.slice(-6000) : ev.reason ?? "terminal did not complete";
