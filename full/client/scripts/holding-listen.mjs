@@ -1332,7 +1332,7 @@ Jira: ${issue}` });
                     }
                     log(`QC terminal ${issue}: command=${command} status=${ev.status ?? "unknown"}${ev.exit_code !== undefined ? ` exit_code=${ev.exit_code}` : ""}${ev.reason ? ` reason=${ev.reason}` : ""}`);
                     const completed = ev.status === "completed";
-                    const out = completed ? `stdout:\n${ev.stdout ?? ""}\nstderr:\n${ev.stderr ?? ""}`.slice(-6000) : ev.reason ?? "terminal did not complete";
+                    const out = completed ? `stdout:\n${ev.stdout ?? ev.transcript ?? ""}\nstderr:\n${ev.stderr ?? ""}`.slice(-6000) : ev.reason ?? "terminal did not complete";
                     const invalid = L.qaOutputFailure(out);
                     result = { name: c.name, command, runner: "registered_terminal", exit_code: ev.exit_code ?? null, failure_kind: !completed || invalid ? "execution" : ev.exit_code === 0 ? null : "check", ok: completed && ev.exit_code === 0 && !invalid, out: invalid ? `${invalid}\n${out}` : out };
                   }

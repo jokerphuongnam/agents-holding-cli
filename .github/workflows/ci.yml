@@ -41,6 +41,7 @@ jobs:
           node tests/dispatch_errors_test.mjs
           node tests/listener_events_test.mjs
           node tests/workflow_invariant_test.mjs
+          node tests/terminal_runtime_test.mjs
           node tests/access_exception_test.mjs
           node tests/internal_policy_access_test.mjs
       - name: Verify Linux bubblewrap policy isolation

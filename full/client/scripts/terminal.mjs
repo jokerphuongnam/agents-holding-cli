@@ -10,6 +10,7 @@ import { createConnection } from "node:net";
 import { fileURLToPath } from "node:url";
 import { deviceId } from "./skills.mjs";
 import * as Registry from "./registry.mjs";
+import { dispatchTerminal } from "./terminal-runtime.mjs";
 import * as Company from "./company.mjs";
 const dir = join(homedir(), ".config/agents-holding/terminal-sessions"), file = join(dir, "sessions.json");
 const load = () => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return {}; } }, save = (x) => {
@@ -122,11 +123,11 @@ if (cmd === "register") {
   const scope = resolveScope(args), [id, ...commandParts] = scope.positional;
   const s = requireSession(id, scope), command = commandParts.join(" "); if (!id || !command) usage();
   if (s.status !== "connected" || !s.socket) { console.error("terminal disconnected; run holding terminal register again"); process.exit(1); }
-  const c = createConnection(s.socket); let out=""; let completion = null;
-  c.on("data", (b) => { const text = b.toString(); out += text; process.stdout.write(b); for (const line of text.split("\n")) { try { const x = JSON.parse(line); if (x.event === "completion") completion = x; } catch {} } });
-  c.on("connect", () => c.write(JSON.stringify({ op: "dispatch", token: s.token, command }) + "\n"));
-  c.on("error", () => { console.error("terminal IPC disconnected"); process.exitCode=1; });
-  c.on("close", () => { if (!completion || completion.command !== command || completion.repo !== s.repo || completion.cwd !== s.cwd || completion.exit_code !== 0) process.exitCode=1; });
+  const result = await dispatchTerminal(s, command);
+  const transcript = result.transcript ?? result.stdout ?? result.output ?? "";
+  if (transcript) process.stdout.write(transcript);
+  if (result.status !== "completed") { console.error(`terminal dispatch ${result.status ?? "failed"}: ${result.reason ?? "no completion evidence"}`); process.exitCode = 1; }
+  else if (result.exit_code !== 0) process.exitCode = Number.isInteger(result.exit_code) ? result.exit_code : 1;
 } else if (cmd === "unregister") {
   const scope = resolveScope(args), [id] = scope.positional, s = requireSession(id, scope);
   if (s.socket && s.token) { const c=createConnection(s.socket); c.on("connect",()=>c.write(JSON.stringify({op:"unregister",token:s.token})+"\n")); c.on("data",()=>c.destroy()); c.on("error",()=>{}); }
