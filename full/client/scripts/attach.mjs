@@ -4,6 +4,7 @@ import { basename, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { jiraToken } from "./lean.mjs";
+import * as O from "./oauth.mjs";
 
 const flag = (a, f) => { const i = a.indexOf(f); if (i < 0) return undefined; const v = a[i + 1]; a.splice(i, 2); return v; };
 const flags = (a, f) => { const out = []; let v; while ((v = flag(a, f)) !== undefined) out.push(v); return out; };
@@ -50,7 +51,6 @@ function apiTokenBases(cfg, tk) {
 }
 /** Resolve Atlassian access without prompting. OAuth Keychain first, else API token from jira.json + Keychain. */
 export async function atlassianToken(home = homedir(), selector = {}) {
-  const O = await import("./oauth.mjs");
   // A legacy active-account marker can point at a token without accessible
   // Jira resources. Prefer the connected site from jira.json so OAuth always
   // resolves to a cloud-scoped token instead of falling back to Basic Auth.
@@ -130,11 +130,51 @@ export function mdToStorage(md) {
 export async function confluencePage(action, space, title, file, attach = [], { fetchFn = fetch, A, dry = false, account = "" } = {}) {
   A ??= await atlassian(homedir(), { account });
   if (!space || !title || (action !== "get" && !file)) throw new Error('usage: holding confluence page get <SPACE> "<title>" [--account ID] | create|update <SPACE> <title> --file page.md [--attach shot.png] [--account ID]');
-  const W = A.wiki, H = () => ({ Authorization: A.auth(), Accept: "application/json", "Content-Type": "application/json" });
-  const found = (await ok(await fetchFn(`${W}/content?spaceKey=${encodeURIComponent(space)}&title=${encodeURIComponent(title)}&expand=version,body.storage`, { headers: H() }), "Confluence find")).results?.[0];
+  const pool = O.loadPool("atlassian");
+  const candidates = [];
+  const seenTokens = new Set();
+  const add = (client, identity) => { if (identity && !seenTokens.has(identity)) { seenTokens.add(identity); candidates.push(client); } };
+  if (account) {
+    for (const t of pool) if ([t.account_label, t.account, t.account_id, t.internal_alias].includes(account)) {
+      try { add(oauthBases(t), t.access_token); } catch {}
+    }
+  }
+  const activeToken = A.auth?.();
+  add(A, activeToken?.startsWith("Bearer ") ? activeToken.slice(7) : activeToken);
+  for (const t of pool) {
+    try {
+      const client = oauthBases(t);
+      // A Cloud ID identifies the site, not the Atlassian user. Multiple
+      // users can share a site while having different OAuth scopes.
+      add(client, t.access_token);
+    } catch {}
+  }
+  const H = (client) => ({ Authorization: client.auth(), Accept: "application/json", "Content-Type": "application/json" });
+  let selected, found;
+  const accountErrors = [];
+  for (const client of candidates) {
+    const name = client.account || client.site || "account";
+    try {
+      const response = await fetchFn(`${client.wiki}/content?spaceKey=${encodeURIComponent(space)}&title=${encodeURIComponent(title)}&expand=version,body.storage`, { headers: H(client) });
+      if (!response.ok) {
+        let detail = ""; try { const j = await response.json(); detail = (j.errorMessages ?? [j.message ?? j.error ?? ""]).join("; "); } catch {}
+        throw new Error(`${response.status}${detail ? `: ${detail}` : ""}`);
+      }
+      const data = await response.json();
+      selected = client; found = data.results?.[0]; break;
+    } catch (e) { accountErrors.push(`${name}: ${e.message}`); }
+  }
+  if (!selected) {
+    const reasons = [...new Set(accountErrors.map((x) => x.slice(x.indexOf(": ") + 2)))];
+    const summary = reasons.length === 1
+      ? reasons[0]
+      : `Confluence request failed for all connected Atlassian accounts:\n${accountErrors.map((x) => `- ${x}`).join("\n")}`;
+    throw new Error(`${summary}\nConnect another account with: holding atlassian connect --account <name>.`);
+  }
+  A = selected;
   if (action === "get") {
     if (!found) throw new Error(`page "${title}" not found in ${space}`);
-    const page = await ok(await fetchFn(`${W}/content/${encodeURIComponent(found.id)}?expand=body.storage`, { headers: H() }), "Confluence read");
+    const page = await ok(await fetchFn(`${A.wiki}/content/${encodeURIComponent(found.id)}?expand=body.storage`, { headers: H(A) }), "Confluence read");
     const url = `${A.site ?? ""}/wiki${page._links?.webui ?? `/pages/${page.id ?? found.id}`}`;
     return `# ${page.title ?? found.title}\n\n${page.body?.storage?.value ?? found.body?.storage?.value ?? ""}\n\n${url}`;
   }
@@ -143,9 +183,9 @@ export async function confluencePage(action, space, title, file, attach = [], { 
   if (action === "update" && !found) throw new Error(`page "${title}" not found in ${space} (use: holding confluence page create)`);
   if (dry) return `DRY: would ${action} "${title}" in ${space} (${body.length} chars${attach.length ? `, ${attach.length} attachment(s)` : ""})`;
   const page = action === "create"
-    ? await ok(await fetchFn(`${W}/content`, { method: "POST", headers: H(), body: JSON.stringify({ type: "page", title, space: { key: space }, body: { storage: { value: body, representation: "storage" } } }) }), "Confluence create")
-    : await ok(await fetchFn(`${W}/content/${found.id}`, { method: "PUT", headers: H(), body: JSON.stringify({ type: "page", title, version: { number: found.version.number + 1 }, body: { storage: { value: body, representation: "storage" } } }) }), "Confluence update");
-  if (attach.length) await ok(await fetchFn(`${W}/content/${page.id}/child/attachment`, { method: "PUT", headers: { Authorization: A.auth(), "X-Atlassian-Token": "no-check", Accept: "application/json" }, body: form(attach) }), "Confluence attach");
+    ? await ok(await fetchFn(`${A.wiki}/content`, { method: "POST", headers: H(A), body: JSON.stringify({ type: "page", title, space: { key: space }, body: { storage: { value: body, representation: "storage" } } }) }), "Confluence create")
+    : await ok(await fetchFn(`${A.wiki}/content/${found.id}`, { method: "PUT", headers: H(A), body: JSON.stringify({ type: "page", title, version: { number: found.version.number + 1 }, body: { storage: { value: body, representation: "storage" } } }) }), "Confluence update");
+  if (attach.length) await ok(await fetchFn(`${A.wiki}/content/${page.id}/child/attachment`, { method: "PUT", headers: { Authorization: A.auth(), "X-Atlassian-Token": "no-check", Accept: "application/json" }, body: form(attach) }), "Confluence attach");
   return `${action === "create" ? "created" : "updated"} "${title}" in ${space}: ${A.site ?? ""}/wiki${page._links?.webui ?? `/pages/${page.id}`}`;
 }
 if (process.argv[1] && resolve(process.argv[1]) === new URL(import.meta.url).pathname) {
