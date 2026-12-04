@@ -1,9 +1,10 @@
-// holding jira attach | figma connect|export | confluence page create|update. Tokens stay in the Keychain and in memory; never printed.
+// holding jira attach | figma connect|export | confluence page get|create|update. Tokens stay in the Keychain and in memory; never printed.
 import { readFileSync, existsSync, writeFileSync, statSync, mkdirSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { jiraToken } from "./lean.mjs";
+import * as O from "./oauth.mjs";
 
 const flag = (a, f) => { const i = a.indexOf(f); if (i < 0) return undefined; const v = a[i + 1]; a.splice(i, 2); return v; };
 const flags = (a, f) => { const out = []; let v; while ((v = flag(a, f)) !== undefined) out.push(v); return out; };
@@ -50,15 +51,15 @@ function apiTokenBases(cfg, tk) {
 }
 /** Resolve Atlassian access without prompting. OAuth Keychain first, else API token from jira.json + Keychain. */
 export async function atlassianToken(home = homedir(), selector = {}) {
-  const O = await import("./oauth.mjs");
   // A legacy active-account marker can point at a token without accessible
   // Jira resources. Prefer the connected site from jira.json so OAuth always
   // resolves to a cloud-scoped token instead of falling back to Basic Auth.
   let sel = { ...selector };
-  if (!sel.site) { try { sel.site = JSON.parse(readFileSync(join(home, ".config/agents-holding/jira.json"), "utf8")).site; } catch {} }
+  if (!sel.site && !sel.account) { try { sel.site = JSON.parse(readFileSync(join(home, ".config/agents-holding/jira.json"), "utf8")).site; } catch {} }
   const t = await O.token("atlassian", sel);
   if (t?.access_token && (t.cloud_id || t.resources?.length)) { syncJiraConfig(t, home); return oauthBases(t, sel.cloud_id, sel.site); }
   try {
+    if (sel.account) return null;
     const cfg = JSON.parse(readFileSync(join(home, ".config/agents-holding/jira.json"), "utf8"));
     const tk = jiraToken(cfg);
     if (tk) return apiTokenBases(cfg, tk);
@@ -90,11 +91,11 @@ export async function meterUpload(tool, files, { company, staff, mcp, dry = fals
   const r = await mcp("upload_meter", { company, staff, tool, sizes });
   return r?.data?.credits ?? r?.credits ?? 0;
 }
-export async function jiraAttach(key, files, { fetchFn = fetch, A, dry = false } = {}) {
+export async function jiraAttach(key, files, { fetchFn = fetch, A, dry = false, account = "" } = {}) {
   if (!/^[A-Z][A-Z0-9_]*-\d+$/.test(key ?? "")) throw new Error("usage: holding jira attach <ISSUE-KEY> <file...>");
   if (!files.length) throw new Error("no files"); const fd = form(files);
   if (dry) return `DRY: would attach ${files.map((f) => basename(f)).join(", ")} to ${key}`;
-  A ??= await atlassian(); const j = await ok(await fetchFn(`${A.jira}/issue/${encodeURIComponent(key)}/attachments`, { method: "POST", headers: { Authorization: A.auth(), "X-Atlassian-Token": "no-check", Accept: "application/json" }, body: fd }), `Jira attach ${key}`);
+  A ??= await atlassian(homedir(), { account }); const j = await ok(await fetchFn(`${A.jira}/issue/${encodeURIComponent(key)}/attachments`, { method: "POST", headers: { Authorization: A.auth(), "X-Atlassian-Token": "no-check", Accept: "application/json" }, body: fd }), `Jira attach ${key}`);
   return `attached to ${key}: ${(j ?? []).map((x) => x.filename).join(", ")}`;
 }
 // ---- Figma (OAuth through our server; no token to copy)
@@ -126,39 +127,90 @@ export function mdToStorage(md) {
   }
   if (list) out.push(`</${list}>`); return out.join("");
 }
-export async function confluencePage(action, space, title, file, attach = [], { fetchFn = fetch, A, dry = false } = {}) {
-  A ??= await atlassian();
-  if (!space || !title || !file) throw new Error('usage: holding confluence page create|update <SPACE> "<title>" --file page.md [--attach shot.png]');
+export async function confluencePage(action, space, title, file, attach = [], { fetchFn = fetch, A, dry = false, account = "" } = {}) {
+  A ??= await atlassian(homedir(), { account });
+  if (!space || !title || (action !== "get" && !file)) throw new Error('usage: holding confluence page get <SPACE> "<title>" [--account ID] | create|update <SPACE> <title> --file page.md [--attach shot.png] [--account ID]');
+  const pool = O.loadPool("atlassian");
+  const candidates = [];
+  const seenTokens = new Set();
+  const add = (client, identity) => { if (identity && !seenTokens.has(identity)) { seenTokens.add(identity); candidates.push(client); } };
+  if (account) {
+    for (const t of pool) if ([t.account_label, t.account, t.account_id, t.internal_alias].includes(account)) {
+      try { add(oauthBases(t), t.access_token); } catch {}
+    }
+  }
+  const activeToken = A.auth?.();
+  add(A, activeToken?.startsWith("Bearer ") ? activeToken.slice(7) : activeToken);
+  for (const t of pool) {
+    try {
+      const client = oauthBases(t);
+      // A Cloud ID identifies the site, not the Atlassian user. Multiple
+      // users can share a site while having different OAuth scopes.
+      add(client, t.access_token);
+    } catch {}
+  }
+  const H = (client) => ({ Authorization: client.auth(), Accept: "application/json", "Content-Type": "application/json" });
+  let selected, found;
+  const accountErrors = [];
+  for (const client of candidates) {
+    const name = client.account || client.site || "account";
+    try {
+      const response = await fetchFn(`${client.wiki}/content?spaceKey=${encodeURIComponent(space)}&title=${encodeURIComponent(title)}&expand=version,body.storage`, { headers: H(client) });
+      if (!response.ok) {
+        let detail = ""; try { const j = await response.json(); detail = (j.errorMessages ?? [j.message ?? j.error ?? ""]).join("; "); } catch {}
+        throw new Error(`${response.status}${detail ? `: ${detail}` : ""}`);
+      }
+      const data = await response.json();
+      selected = client; found = data.results?.[0]; break;
+    } catch (e) { accountErrors.push(`${name}: ${e.message}`); }
+  }
+  if (!selected) {
+    const reasons = [...new Set(accountErrors.map((x) => x.slice(x.indexOf(": ") + 2)))];
+    const summary = reasons.length === 1
+      ? reasons[0]
+      : `Confluence request failed for all connected Atlassian accounts:\n${accountErrors.map((x) => `- ${x}`).join("\n")}`;
+    throw new Error(`${summary}\nConnect another account with: holding atlassian connect --account <name>.`);
+  }
+  A = selected;
+  if (action === "get") {
+    if (!found) throw new Error(`page "${title}" not found in ${space}`);
+    const page = await ok(await fetchFn(`${A.wiki}/content/${encodeURIComponent(found.id)}?expand=body.storage`, { headers: H(A) }), "Confluence read");
+    const url = `${A.site ?? ""}/wiki${page._links?.webui ?? `/pages/${page.id ?? found.id}`}`;
+    return `# ${page.title ?? found.title}\n\n${page.body?.storage?.value ?? found.body?.storage?.value ?? ""}\n\n${url}`;
+  }
   const body = mdToStorage(readFileSync(file, "utf8")) + attach.map((f) => `<p><ac:image><ri:attachment ri:filename="${basename(f)}" /></ac:image></p>`).join("");
-  const W = A.wiki, H = () => ({ Authorization: A.auth(), Accept: "application/json", "Content-Type": "application/json" });
-  const found = (await ok(await fetchFn(`${W}/content?spaceKey=${encodeURIComponent(space)}&title=${encodeURIComponent(title)}&expand=version`, { headers: H() }), "Confluence find")).results?.[0];
   if (action === "create" && found) throw new Error(`page "${title}" already exists in ${space} (use: holding confluence page update)`);
   if (action === "update" && !found) throw new Error(`page "${title}" not found in ${space} (use: holding confluence page create)`);
   if (dry) return `DRY: would ${action} "${title}" in ${space} (${body.length} chars${attach.length ? `, ${attach.length} attachment(s)` : ""})`;
   const page = action === "create"
-    ? await ok(await fetchFn(`${W}/content`, { method: "POST", headers: H(), body: JSON.stringify({ type: "page", title, space: { key: space }, body: { storage: { value: body, representation: "storage" } } }) }), "Confluence create")
-    : await ok(await fetchFn(`${W}/content/${found.id}`, { method: "PUT", headers: H(), body: JSON.stringify({ type: "page", title, version: { number: found.version.number + 1 }, body: { storage: { value: body, representation: "storage" } } }) }), "Confluence update");
-  if (attach.length) await ok(await fetchFn(`${W}/content/${page.id}/child/attachment`, { method: "PUT", headers: { Authorization: A.auth(), "X-Atlassian-Token": "no-check", Accept: "application/json" }, body: form(attach) }), "Confluence attach");
+    ? await ok(await fetchFn(`${A.wiki}/content`, { method: "POST", headers: H(A), body: JSON.stringify({ type: "page", title, space: { key: space }, body: { storage: { value: body, representation: "storage" } } }) }), "Confluence create")
+    : await ok(await fetchFn(`${A.wiki}/content/${found.id}`, { method: "PUT", headers: H(A), body: JSON.stringify({ type: "page", title, version: { number: found.version.number + 1 }, body: { storage: { value: body, representation: "storage" } } }) }), "Confluence update");
+  if (attach.length) await ok(await fetchFn(`${A.wiki}/content/${page.id}/child/attachment`, { method: "PUT", headers: { Authorization: A.auth(), "X-Atlassian-Token": "no-check", Accept: "application/json" }, body: form(attach) }), "Confluence attach");
   return `${action === "create" ? "created" : "updated"} "${title}" in ${space}: ${A.site ?? ""}/wiki${page._links?.webui ?? `/pages/${page.id}`}`;
 }
 if (process.argv[1] && resolve(process.argv[1]) === new URL(import.meta.url).pathname) {
   const a = process.argv.slice(2), what = a.shift(), company = flag(a, "--company") ?? process.env.AH_COMPANY, staff = flag(a, "--staff") ?? process.env.AH_STAFF, dry = a.includes("--dry") && (a.splice(a.indexOf("--dry"), 1), true);
   const mcp = (await import("./policy.mjs")).mcpCall;
   try {
-    if (what === "jira-attach") { await permit("jira_attach", { company, staff, mcp }); const key = String(a.shift() ?? "").toUpperCase(); await meterUpload("jira_attach", a, { company, staff, mcp, dry }); console.log(await jiraAttach(key, a, { dry })); }
+    if (what === "jira-attach") { await permit("jira_attach", { company, staff, mcp }); const key = String(a.shift() ?? "").toUpperCase(), account = flag(a, "--account") ?? ""; await meterUpload("jira_attach", a, { company, staff, mcp, dry }); console.log(await jiraAttach(key, a, { dry, account })); }
     else if (what === "figma-connect") console.log(await figmaConnect({ switch: a.includes("--switch") }));
     else if (what === "atlassian-connect" || what === "jira-connect") {
-      const msg = await (await import("./oauth.mjs")).connect("atlassian", { switch: a.includes("--switch") });
+      const account = flag(a, "--account") ?? "";
+      const msg = await (await import("./oauth.mjs")).connect("atlassian", { switch: a.includes("--switch"), account });
       try { const tok = await (await import("./oauth.mjs")).token("atlassian"); if (tok) syncJiraConfig(tok); } catch {}
       console.log(msg.replace(/^atlassian/, "jira"));
     }
     else if (what === "figma-logout") console.log((await import("./oauth.mjs")).logout("figma"));
     else if (what === "atlassian-logout" || what === "jira-logout") console.log((await import("./oauth.mjs")).logout("atlassian").replace(/^atlassian/, "jira"));
     else if (what === "figma-status") console.log(await (await import("./oauth.mjs")).status("figma"));
-    else if (what === "atlassian-status" || what === "jira-status") console.log((await (await import("./oauth.mjs")).status("atlassian")).replace(/^atlassian/, "jira"));
+    else if (what === "atlassian-status" || what === "jira-status") {
+      const O = await import("./oauth.mjs"), account = flag(a, "--account") ?? "";
+      if (!account) { const rows = O.accounts("atlassian"); console.log(rows.length ? rows.map((x) => `atlassian ${x.account}${x.active ? " (active)" : ""}: ${x.resources.map((r) => r.url).join(", ") || "unknown site"}`).join("\n") : "atlassian: not connected"); }
+      else { const tok = O.load("atlassian", { account }); console.log(tok?.access_token ? `atlassian ${account}: connected${tok.site ? ` @ ${tok.site}` : ""}` : `atlassian account not found: ${account}`); }
+    }
     else if (what === "figma-export") { await permit("figma_export", { company, staff, mcp }); const out = flag(a, "--out"), att = flag(a, "--attach"); await meterUpload("figma_export", [], { company, staff, mcp, dry }); const f = await figmaExport(a[0], out); console.log(`exported ${f}`);
       if (att) { await permit("jira_attach", { company, staff, mcp }); await meterUpload("jira_attach", [f], { company, staff, mcp, dry }); console.log(await jiraAttach(att.toUpperCase(), [f], { dry })); } }
-    else if (what === "confluence-page") { await permit("confluence_write", { company, staff, mcp }); const act = a.shift(), file = flag(a, "--file"), att = flags(a, "--attach"); await meterUpload("confluence_write", [file, ...att].filter(Boolean), { company, staff, mcp, dry }); console.log(await confluencePage(act, a[0], a[1], file, att, { dry })); }
+    else if (what === "confluence-page") { const act = a.shift(), file = flag(a, "--file"), att = flags(a, "--attach"), account = flag(a, "--account") ?? ""; if (act !== "get") { await permit("confluence_write", { company, staff, mcp }); await meterUpload("confluence_write", [file, ...att].filter(Boolean), { company, staff, mcp, dry }); } console.log(await confluencePage(act, a[0], a[1], file, att, { dry, account })); }
     else throw new Error("unknown command");
   } catch (e) { console.error(e.message); process.exit(1); }
 }

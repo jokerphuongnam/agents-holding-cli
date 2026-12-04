@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import "./kc-guard.mjs"; // pin keychain calls to the real login keychain (never a dialog under a fake HOME)
 // holding help [group|command]  (aliases: document, docs). The server decides which commands this key may run
-// (POST <mcp>/help, plan/role/owner verified server-side); this file only renders. Cache: ~/.config/agents-holding/help/<sha256(key)[0:16]>.json
+// (POST <mcp>/help, plan/role/owner verified server-side); this file renders and guarantees the
+// locally shipped Confluence syntax stays visible even when a server/cache is behind.
+// Cache: ~/.config/agents-holding/help/<sha256(key)[0:16]>.json
 // (the key itself is never stored). Offline: that key's cached list, else the built-in no-key list.
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -22,17 +24,25 @@ export const NOKEY = { en: { lang: "en", scope: "nokey", groups: [
   { n: 1, id: "setup", title: "Cài đặt", cmds: [["setup sync [--claude]", "Cài lệnh / vào agent của bạn"], ["setup open '<setup_url>'", "Mở link cài đặt"], ["doctor [--server]", "Kiểm tra từng bước cài đặt"], ["help [group|command]", "Trợ giúp này (alias: document, docs)"]] },
   { n: 2, id: "key", title: "Key bản quyền", cmds: [["key generate", "Tạo key Free cho máy này"], ["key import", "Dùng key có sẵn trên máy này (nhập ẩn)"], ["key show", "Mã key, gói, credit, thiết bị của bạn"]] }] } };
 const norm = (h) => ({ ...h, groups: h.groups.map((g, i) => ({ ...g, cmds: g.cmds.map((c, j) => Array.isArray(c) ? { n: `${g.n ?? i + 1}.${j + 1}`, cmd: c[0], text: c[1] } : c) })) });
+const localConfluenceHelp = (h) => {
+  const groups = h.groups.map((g) => ({ ...g, cmds: [...g.cmds] }));
+  let group = groups.find((g) => /^(cli|tools|integrations|jira)$/.test(g.id) || /jira|atlassian|integration|setup/i.test(g.title));
+  if (!group) { group = { n: groups.length + 1, id: "confluence", title: h.lang === "vi" ? "Confluence" : "Confluence", cmds: [] }; groups.push(group); }
+  if (group.cmds.some((c) => /confluence page get/.test(c.cmd ?? c[0] ?? ""))) return { ...h, groups };
+  group.cmds.push({ n: `${group.n}.${group.cmds.length + 1}`, cmd: 'confluence page get|create|update <SPACE> "<title>" [--file md] [--attach png] [--account ID]', text: h.lang === "vi" ? "Đọc hoặc cập nhật trang Confluence; tự thử các tài khoản Atlassian đã kết nối." : "Read or update a Confluence page; tries connected Atlassian accounts." });
+  return { ...h, groups };
+};
 async function load() {
   let note = "";
   if (key && !process.env.AH_HELP_OFFLINE) {
     try {
       const r = await fetch(url, { method: "POST", signal: AbortSignal.timeout(8000), headers: { Authorization: `Bearer ${key}`, "X-AH-Lang": lang, "X-AH-Client": "ah-cli", ...(dev ? { "X-AH-Device": dev } : {}) }, body: "{}" });
-      if (r.ok) { const h = await r.json(); if (Array.isArray(h?.groups)) { try { mkdirSync(dir, { recursive: true, mode: 0o700 }); writeFileSync(cacheFile(key), JSON.stringify(h), { mode: 0o600 }); } catch {} return { h, note }; } }
+      if (r.ok) { const h = await r.json(); if (Array.isArray(h?.groups)) { const ready = localConfluenceHelp(h); try { mkdirSync(dir, { recursive: true, mode: 0o700 }); writeFileSync(cacheFile(key), JSON.stringify(ready), { mode: 0o600 }); } catch {} return { h: ready, note }; } }
     } catch {}
-    try { return { h: JSON.parse(readFileSync(cacheFile(key), "utf8")), note: lang === "vi" ? "(ngoại tuyến: danh sách đã lưu của key này)" : "(offline: this key's cached list)" }; } catch {}
+    try { return { h: localConfluenceHelp(JSON.parse(readFileSync(cacheFile(key), "utf8"))), note: lang === "vi" ? "(ngoại tuyến: danh sách đã lưu của key này)" : "(offline: this key's cached list)" }; } catch {}
     note = lang === "vi" ? "(ngoại tuyến, chưa có danh sách cho key này: chỉ lệnh cài đặt)" : "(offline and no cached list for this key: setup commands only)";
   } else if (!key) note = lang === "vi" ? "(chưa có key: chạy holding key generate hoặc holding key import để thấy mọi lệnh)" : "(no key on this Mac: run holding key generate or holding key import to see every command)";
-  return { h: NOKEY[lang], note };
+  return { h: localConfluenceHelp(NOKEY[lang]), note };
 }
 export function render(h0, q = "") {
   const h = norm(h0), out = [], ql = q.toLowerCase().trim();

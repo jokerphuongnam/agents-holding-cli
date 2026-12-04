@@ -38,7 +38,7 @@ export const load = (p, selector = {}) => {
     const xs = loadPool(p);
     const site = String(selector.site ?? "").replace(/\/$/, "");
     const cloud = selector.cloud_id ?? selector.cloudId;
-    const hit = xs.find((x) => selector.account && accountKey(x) === selector.account) ??
+    const hit = xs.find((x) => selector.account && (x.account_label === selector.account || accountKey(x) === selector.account || x.internal_alias === selector.account || x.account_id === selector.account)) ??
       xs.find((x) => cloud && (x.cloud_id === cloud || x.resources?.some((r) => r.id === cloud))) ??
       xs.find((x) => site && (x.site === site || x.resources?.some((r) => String(r.url).replace(/\/$/, "") === site))) ??
       xs.find((x) => accountKey(x) === kc(activeSvc(p))) ?? xs[0];
@@ -51,7 +51,15 @@ export const save = (p, t) => {
   else execFileSync("security", ["add-generic-password", "-U", "-s", svc(p), "-a", process.env.USER, "-w", JSON.stringify(t)], { stdio: "ignore" });
 };
 export const clear = (p) => { if (p === "atlassian") { kcDel(activeSvc(p)); return; } kcDel(svc(p)); };
-export const accounts = (p = "atlassian") => loadPool(p).map((x) => ({ account: accountKey(x), resources: x.resources ?? [], active: accountKey(load(p)) === accountKey(x) }));
+export const accounts = (p = "atlassian") => loadPool(p).map((x) => ({ account: x.account_label || accountKey(x), resources: x.resources ?? [], active: accountKey(load(p)) === accountKey(x) }));
+export function removeAccount(provider, id) {
+  if (provider !== "atlassian" || !id) throw new Error("usage: holding jira account logout <account-id-or-label>");
+  const xs = loadPool(provider), hit = xs.find((x) => x.account_label === id || accountKey(x) === id || x.internal_alias === id || x.account_id === id);
+  if (!hit) throw new Error(`account not found: ${id}`);
+  savePool(provider, xs.filter((x) => accountKey(x) !== accountKey(hit)));
+  if (kc(activeSvc(provider)) === accountKey(hit)) kcDel(activeSvc(provider));
+  return `atlassian account removed from local pool: ${hit.account_label || accountKey(hit)}`;
+}
 const key = () => process.env.AGENTS_HOLDING_KEY || kc("agents-holding-license");
 async function post(path, body, f = fetch) { const k = key(); if (!k) throw new Error("no agents-holding key (run setup first)");
   const r = await f(BASE() + path, { method: "POST", headers: { Authorization: `Bearer ${k}`, "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -59,7 +67,7 @@ async function post(path, body, f = fetch) { const k = key(); if (!k) throw new 
 export const connectHint = (p) => `Not connected to ${p}. Run: holding ${p} connect  (opens the browser to approve; no key to copy)`;
 const openUrl = (u) => { try { spawn(process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open", process.platform === "win32" ? ["/c", "start", "", u] : [u], { stdio: "ignore", detached: true }).unref(); return true; } catch { return false; } };
 /** Account label only (never the token). Prefers stored account, then site host. */
-export function accountOf(t) { if (!t) return null; return t.account || t.handle || t.email || (t.site ? String(t.site).replace(/^https?:\/\//, "") : null) || "connected"; }
+export function accountOf(t) { if (!t) return null; return t.account_label || t.account || t.handle || t.email || (t.site ? String(t.site).replace(/^https?:\/\//, "") : null) || "connected"; }
 export async function status(provider) {
   const t = load(provider); if (!t?.access_token) return `${provider}: not connected`;
   return `${provider}: connected as ${accountOf(t)}`;
@@ -140,7 +148,8 @@ async function enrichAccount(provider, tok, f = fetch) {
       } }
   } catch {} return tok;
 }
-export async function connect(provider, { log = console.log, timeoutMs = 300000, switch: sw = false } = {}) {
+export async function connect(provider, { log = console.log, timeoutMs = 300000, switch: sw = false, account = "" } = {}) {
+  if (provider === "atlassian" && account && loadPool(provider).some((x) => x.account_label === account || accountKey(x) === account)) throw new Error(`account label already exists: ${account}; pick another label`);
   if (provider === "atlassian" && loadPool(provider).length) log(`${provider}: adding another account; existing accounts remain in the pool`);
   else if (sw && load(provider)) log(`${provider}: adding another account; existing account remains in the pool`);
   else if (!sw && load(provider)?.access_token && provider !== "atlassian") return `${provider}: already connected as ${accountOf(load(provider))}`;
@@ -158,7 +167,7 @@ export async function connect(provider, { log = console.log, timeoutMs = 300000,
     while (!tok && Date.now() - t0 < timeoutMs) { const j = await post("/claim", { provider, state: b.state, verifier }); if (!j.pending) tok = j; else await new Promise((r) => setTimeout(r, 2000)); }
     if (!tok) throw new Error("timed out waiting for approval");
     tok = await enrichAccount(provider, tok);
-    if (provider === "atlassian") tok.internal_alias ??= internalAlias();
+    if (provider === "atlassian") { tok.internal_alias ??= internalAlias(); if (account) tok.account_label = account; }
     save(provider, tok); return `${provider} connected as ${accountOf(tok)}`;
   } finally { srv.closeAllConnections?.(); srv.closeIdleConnections?.(); srv.close(); srv.unref?.(); }
 }
