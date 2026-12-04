@@ -258,8 +258,22 @@ export function detectChecks(repo, has = (f) => existsSync(join(repo, f)), read 
   return out;
 }
 export function runChecks(repo, checks, exec = (c, a) => execFileSync(c, a, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5 * 60 * 1000, env: { ...process.env, CI: "1" } })) {
-  return checks.map((c) => { const command = [c.cmd, ...(c.args ?? [])].join(" "); try { const o = exec(c.cmd, c.args); return { name: c.name, command, runner: "local", exit_code: 0, failure_kind: null, ok: true, out: clip(o, 1200) }; }
+  return checks.map((c) => { const command = [c.cmd, ...(c.args ?? [])].join(" "); try { const o = exec(c.cmd, c.args), out = clip(o, 6000), invalid = qaOutputFailure(out); return { name: c.name, command, runner: "local", exit_code: 0, failure_kind: invalid ? "execution" : null, ok: !invalid, out: invalid ? `${invalid}\n${out}` : out }; }
     catch (e) { const exitCode = Number.isFinite(Number(e.status)) ? Number(e.status) : null; return { name: c.name, command, runner: "local", exit_code: exitCode, failure_kind: e.code === "ENOENT" || e.signal || exitCode === null || exitCode === 127 ? "execution" : "check", ok: false, out: clip(`${e.stdout ?? ""}\n${e.stderr ?? ""}\n${e.message ?? ""}`.split("\n").filter(Boolean).slice(-60).join("\n"), 6000) }; } });
+}
+/** A zero shell status cannot turn an invalid/missing test invocation into QA evidence. */
+export function qaOutputFailure(output) {
+  const text = String(output ?? "");
+  const patterns = [
+    /\bcommand not found\b/i,
+    /\b(?:no such file or directory|not recognized as an internal or external command)\b/i,
+    /\b(?:unknown|unrecognized|invalid) (?:command|option|argument|flag)\b/i,
+    /\bmissing script\s*:/i,
+    /\bno test specified\b/i,
+    /\b(?:could not|cannot|can't) find (?:the )?(?:command|executable|binary)\b/i,
+  ];
+  const match = patterns.find((pattern) => pattern.test(text));
+  return match ? `QA execution invalid: output indicates a missing tool or invalid invocation (${match.source}).` : null;
 }
 /** Validate evidence returned by a user-bound terminal session. The listener
  * never executes declared terminal commands itself and never accepts a model
@@ -290,6 +304,7 @@ export function validatePtyExecutionEvidence({ session, result, command, repo, a
 }
 /** QC verdict: a check fails QC only if it passed on the baseline (pre-existing failures are reported, not blamed on the change). */
 export function qcVerdict(baseline, after) {
+  after = after.map((r) => { const invalid = qaOutputFailure(r.out); return invalid && r.ok ? { ...r, ok: false, failure_kind: "execution", out: `${invalid}\n${r.out}` } : r; });
   const was = Object.fromEntries((baseline ?? []).map((r) => [r.name, r.ok]));
   const failed = after.filter((r) => !r.ok && was[r.name] !== false), preexisting = after.filter((r) => !r.ok && was[r.name] === false);
   const passed = after.filter((r) => r.ok);
