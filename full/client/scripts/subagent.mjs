@@ -27,7 +27,7 @@ export const fileRefs = (paths = [], cwd = process.cwd()) => paths.length ? "Fil
 
 // ---- 4. fixed short result template ----
 export const SUMMARY_MAX = 1200;
-export const SUMMARY_SCHEMA = { type: "object", properties: { status: { type: "string", enum: ["done", "partial", "blocked"] }, summary: { type: "string" }, changes: { type: "array", items: { type: "string" } }, next: { type: "string" } }, required: ["status", "summary"] };
+export const SUMMARY_SCHEMA = { type: "object", properties: { status: { type: "string", enum: ["done", "partial", "blocked"] }, summary: { type: "string" }, changes: { type: "array", items: { type: "string" } }, next: { type: "string" } }, required: ["status", "summary", "changes", "next"], additionalProperties: false };
 export const SUMMARY_RULE = "Reply ONLY in this template, no logs, no command output, no diffs: status (done|partial|blocked), summary (<= 3 sentences), changes (<= 8 short items: file or deliverable), next (one line or empty).";
 const clip = (s, n) => { s = String(s ?? "").trim(); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
 /** Normalise any staff result to the template and cut long logs. */
@@ -85,7 +85,7 @@ export function batchTasks(tasks, { small = BATCH_SMALL, max = BATCH_MAX } = {})
   return out;
 }
 export const batchPrompt = (b) => b.length === 1 ? b[0].task : `Do these ${b.length} small tasks in one go. Reply with "items": one template entry per task, same order (id = the number).\n` + b.map((t, n) => `${n + 1}. ${t.task}`).join("\n");
-export const BATCH_SCHEMA = { type: "object", properties: { items: { type: "array", items: { ...SUMMARY_SCHEMA, properties: { id: { type: "number" }, ...SUMMARY_SCHEMA.properties } } } }, required: ["items"] };
+export const BATCH_SCHEMA = { type: "object", properties: { items: { type: "array", items: { ...SUMMARY_SCHEMA, properties: { id: { type: "number" }, ...SUMMARY_SCHEMA.properties }, required: ["id", ...SUMMARY_SCHEMA.required], additionalProperties: false } } }, required: ["items"], additionalProperties: false };
 /** Split one batch result back per task (missing entries -> blocked). */
 export function splitBatch(b, result) {
   if (b.length === 1) return [shortResult(result)];
