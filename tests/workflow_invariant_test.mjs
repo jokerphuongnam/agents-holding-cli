@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { implementationEvidence, terminalSessionEvidence, validatePtyExecutionEvidence, qcChecklist, workChecklist, runChecks, qcVerdict, qaOutputFailure } from "../full/client/scripts/lean.mjs";
 import { flattenStaffs, resolveAgent, staffRuntime } from "../full/client/scripts/agents.mjs";
 import { render } from "../full/client/scripts/providers/command.mjs";
+import { readFileSync } from "node:fs";
 
 const good = { summary: "Changed canonical cache routing", tests: "build: ok; install: ok; smoke: ok" };
 assert.equal(implementationEvidence(good, "abc123", "feature/MARLIN-1 @ abc123").ok, true, "success advances");
@@ -18,6 +19,11 @@ const zeroMissingTool = runChecks("/repo", [{ name: "fake-check", cmd: "sh", arg
 assert.equal(zeroMissingTool[0].exit_code, 0);
 assert.equal(zeroMissingTool[0].ok, false, "missing command with zero exit is not QC success");
 assert.equal(qcVerdict(null, zeroMissingTool).pass, false, "invalid QA invocation cannot pass the gate");
+const listener = readFileSync(new URL("../full/client/scripts/holding-listen.mjs", import.meta.url), "utf8");
+const durableStart = listener.indexOf('kind: "dispatch", body: JSON.stringify(dispatch), correlation_id: correlationId');
+const staffStart = listener.indexOf("await leanRun(p, na, depth)");
+assert.ok(durableStart >= 0 && durableStart < staffStart, "server-side running dispatch is persisted before staff starts");
+assert.match(listener, /terminal_session_id: terminal\.session_id[\s\S]{0,180}terminal_job_id: ev\.job_id/);
 
 const env = { HOME: "/tmp/agents-holding-provider-test", AH_AGENT: "" };
 const global = { default: { provider: "grok", model: "grok-default" }, staff: { "comm-objc-engineer": { provider: "grok", model: "grok-stale" } } };
