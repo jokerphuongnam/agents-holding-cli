@@ -141,9 +141,8 @@ def main():
                  'started_at': job['started_at'], 'completed_at': completed_at}
         try: job['client'].sendall((json.dumps(event) + '\n').encode())
         except OSError: pass
-        print(f"[terminal] completed_at={completed_iso} command={job['command']} exit_code={exit_code} elapsed_sec={elapsed:.1f} output_bytes={len(transcript.encode())} status={status}", flush=True)
-        if job.get('compact_output'):
-            print(f"[terminal] full log: {log_path}", flush=True)
+        # Job metadata is returned over the dispatch socket and stored in the
+        # private log/state; it must not be injected into the interactive PTY.
         try: job['client'].close()
         except OSError: pass
         wrapper = job.get('wrapper_path')
@@ -209,7 +208,6 @@ def main():
                     if active_job:
                         active = jobs.get(active_job, {})
                         error = 'terminal already running this command' if active.get('command') == command else 'terminal is busy'
-                        print(f"[terminal] rejected command={command!r} reason={error} active_command={active.get('command')!r}", flush=True)
                         c.sendall((json.dumps({'ok': False, 'error': error, 'active_job': active_job,
                                                'active_command': active.get('command'),
                                                'active_started_at': active.get('started_at')}) + '\n').encode()); c.close(); continue
@@ -234,7 +232,8 @@ def main():
                     company_scope = ""
                     if meta.get('company'):
                         company_scope = f"export AH_COMPANY={shlex.quote(meta['company'])}; export AH_TERMINAL_SESSION_ID={shlex.quote(sid)}; "
-                    wrapper_body = f"{company_scope}( eval {shlex.quote(command)} ); __ah_exit=$?; printf '%s:%s\\n' {shlex.quote(marker)} \"$__ah_exit\"\n"
+                    done_path = logs_dir / f'{sid}-{job_id}.done'
+                    wrapper_body = f"{company_scope}( eval {shlex.quote(command)} ); __ah_exit=$?; printf '%s:%s\\n' {shlex.quote(marker)} \"$__ah_exit\" > {shlex.quote(str(done_path))}\n"
                     wrapper_path.write_text(wrapper_body)
                     os.chmod(wrapper_path, 0o600)
                     jobs[job_id]['wrapper_path'] = str(wrapper_path)
@@ -244,10 +243,14 @@ def main():
                     wrapped = f"true; . {shlex.quote(str(wrapper_path))}\n"
                     os.write(master, wrapped.encode())
                 else: c.close()
-            if active_job and active_job in jobs and re.search(re.escape(jobs[active_job]['marker'].decode()) + r':-?\d+', jobs[active_job]['buf'].decode(errors='replace')):
-                job = jobs[active_job]; text = job['buf'].decode(errors='replace')
-                match = re.search(re.escape(job['marker'].decode()) + r':(-?\d+)', text); exit_code = int(match.group(1)) if match else 1
-                finish_job(active_job, exit_code)
+            if active_job and active_job in jobs:
+                done_path = logs_dir / f'{sid}-{active_job}.done'
+                if done_path.exists():
+                    try: exit_code = int(done_path.read_text().strip().rsplit(':', 1)[1])
+                    except Exception: exit_code = 1
+                    try: done_path.unlink()
+                    except FileNotFoundError: pass
+                    finish_job(active_job, exit_code)
             elif active_job and active_job in jobs and jobs[active_job].get('cancel_requested_at'):
                 try: shell_foreground = os.tcgetpgrp(master) == os.getpgid(pid)
                 except OSError: shell_foreground = False
