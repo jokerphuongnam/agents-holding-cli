@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # holding update [--check] [--yes]: safe, idempotent client update.
-#  1) refresh client scripts (git ff-only if a checkout; else re-download the free package)
-#  2) regenerate native agent configs + sandbox profiles (policy cache sync per staff)
-#  3) re-sync slash commands   4) restart the Jira Listener if it is installed
+#  1) refresh public client scripts
+#  2) refresh the private Holding System package when GitHub access is available
+#  3) regenerate native agent configs + sandbox profiles (policy cache sync per staff)
+#  4) re-sync slash commands   5) restart the Jira Listener if it is installed
 # --check: only compare the local build with the server's required build; outdated -> arrow menu (AH_AUTO_UPDATE=1 = update without asking).
 # Version: YYYYMMDDNN (build NN that day). Old 8-digit YYYYMMDD = YYYYMMDD00 for compare.
 set -uo pipefail
@@ -132,6 +133,67 @@ ah_refresh_package() {
   return 0
 }
 
+ah_refresh_holding_system() {
+  local agents_home="$HOME/.agents" repo="jokerphuongnam/agents-holding"
+  local marker="$HOME/.agents/holding/.release-version" latest today tmp package_root archive
+
+  # CLI-only installs should keep working without the private Holding System.
+  if [ ! -f "$HOME/.agents/holding/system/install/install_holding_system.sh" ]; then
+    echo "   Holding System not installed; skipped"
+    return 0
+  fi
+  if ! command -v gh >/dev/null 2>&1 || ! gh auth status -h github.com >/dev/null 2>&1; then
+    echo "   private Holding System release skipped (authenticate with 'gh auth login' to update it)"
+    return 0
+  fi
+
+  today="$(date +%Y%m%d)"
+  latest="$(gh release list --repo "$repo" --limit 100 --json tagName,isDraft,isPrerelease 2>/dev/null | jq -r --arg today "$today" '
+    [.[] | select(.isDraft == false and .isPrerelease == false) | .tagName
+     | select(test("^v?[0-9]{10}$")) | sub("^v"; "")
+     | select(.[0:8] <= $today)] | sort | last // empty' 2>/dev/null)"
+  if [ -z "$latest" ]; then
+    echo "   private Holding System release unavailable; skipped"
+    return 0
+  fi
+  if [ -f "$marker" ] && [ "$(tr -d '\r\n' < "$marker")" = "$latest" ]; then
+    echo "   Holding System $latest already installed"
+    return 0
+  fi
+
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/ah-holding-system.XXXXXX")"
+  archive="agents-holding-v$latest.tar.gz"
+  echo "   downloading private Holding System release v$latest"
+  if ! gh release download "v$latest" --repo "$repo" --pattern "$archive" --dir "$tmp" >/dev/null; then
+    rm -rf "$tmp"
+    echo "ERROR: could not download $archive from $repo" >&2
+    return 1
+  fi
+  mkdir -p "$tmp/src"
+  if ! tar xzf "$tmp/$archive" -C "$tmp/src"; then
+    rm -rf "$tmp"
+    echo "ERROR: invalid private Holding System archive" >&2
+    return 1
+  fi
+  package_root="$tmp/src/agents-holding"
+  [ -f "$package_root/install.sh" ] || package_root="$tmp/src"
+  if [ ! -f "$package_root/install.sh" ] || [ ! -f "$package_root/holding/system/install/install_holding_system.sh" ] || [ ! -f "$package_root/holding/system/install/holding_ceo_entry.py" ]; then
+    rm -rf "$tmp"
+    echo "ERROR: private Holding System archive is missing required install files" >&2
+    return 1
+  fi
+
+  if ! bash "$package_root/install.sh" --from-local "$package_root" --dest "$agents_home"; then
+    rm -rf "$tmp"
+    echo "ERROR: private Holding System v$latest failed to install" >&2
+    return 1
+  fi
+  mkdir -p "$(dirname "$marker")"
+  printf '%s\n' "$latest" > "$marker"
+  rm -rf "$tmp"
+  echo "   Holding System updated to $latest"
+}
+
 if [ "${1:-}" = "--check" ]; then
   stamp="$HOME/.config/agents-holding/cache/update-check"; mkdir -p "$(dirname "$stamp")"
   [ -f "$stamp" ] && [ $(( $(date +%s) - $(stat -f %m "$stamp" 2>/dev/null || stat -c %Y "$stamp" 2>/dev/null || echo 0) )) -lt 86400 ] && exit 0
@@ -217,7 +279,7 @@ if [ "$listener_was_active" = 1 ]; then
   trap 'rc=$?; trap - EXIT; if [ "$rc" -ne 0 ]; then restore_listener || rc=1; fi; exit "$rc"' EXIT
 fi
 root="$(git -C "$here" rev-parse --show-toplevel 2>/dev/null || true)"
-echo "1/4 client scripts ($before_raw)"
+echo "1/5 client scripts ($before_raw)"
 echo "   package install: downloading latest published agents-holding-cli release (${AH_VERSION:-latest})"
 if ! ah_refresh_package; then
   echo "ERROR: client update failed; keeping client $before_raw. The published release must contain a downloadable agents-holding-cli-<version>.tar.gz artifact." >&2
@@ -232,16 +294,21 @@ if [ -x "$HOME/.agents-holding/bin/agents-holding-listener" ] && [ -x "$here/ins
   bash "$here/install-rust-listener.sh" >/dev/null 2>&1 || echo "   native Jira Listener update skipped (asset unavailable)"
 fi
 
-echo "2/4 native agent configs + sandbox profiles"
+echo "2/5 Holding System + templates"
+if ! ah_refresh_holding_system; then
+  exit 1
+fi
+
+echo "3/5 native agent configs + sandbox profiles"
 for co in $(ls "$HOME/.config/agents-holding/state" 2>/dev/null); do
   for role in $(node -e 'try{const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(Object.keys(c.staff||{}).join(" "))}catch{}' "$HOME/.config/agents-holding/state/$co/policy.json" 2>/dev/null); do
     AH_COMPANY="$co" node "$here/policy.mjs" sync "$role" --company "$co" >/dev/null 2>&1 && echo "   $co/$role synced" || echo "   $co/$role: sync skipped (offline?)"
   done
 done
 echo "   (configs are also regenerated on every launch)"
-echo "3/4 slash commands"; bash "$here/sync-commands.sh" 2>&1 | tail -1 | sed 's/^/   /'
+echo "4/5 slash commands"; bash "$here/sync-commands.sh" 2>&1 | tail -1 | sed 's/^/   /'
 echo "   syncing local Jira mappings from server"; node "$here/projects.mjs" sync 2>&1 | sed 's/^/   /' || echo "   project mapping sync skipped (offline?)"
-echo "4/4 Jira Listener"
+echo "5/5 Jira Listener"
 lbl=com.agentsholding.jira-listener
 if [ "$listener_was_active" = 1 ]; then
   [ -n "$listener_repo" ] || listener_repo="$PWD"
