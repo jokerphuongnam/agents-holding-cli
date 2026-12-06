@@ -1,4 +1,7 @@
-const siteKey = (value) => String(value ?? "").replace(/\/$/, "").toLowerCase();
+const siteKey = (value) => {
+  const site = String(value ?? "").replace(/\/$/, "").toLowerCase();
+  return site && !/^https?:\/\//.test(site) ? `https://${site}` : site;
+};
 const authFailure = (error) => /(?:->\s*(?:401|403)\b|JIRA_AUTH_EXPIRED)/.test(String(error?.message ?? error));
 
 // Keep account failures quiet until every connected account for this site has

@@ -36,6 +36,7 @@ export function pickBoard(reg, cwd, project, company = null) {
 
 /** HTTP client from resolved auth (OAuth Bearer or API-token Basic). A from attach.atlassian(). */
 export function client(A, fetchFn = fetch) {
+  const errorDetail = (j) => [...(j?.errorMessages ?? []), ...Object.values(j?.errors ?? {}), ...(j?.message ? [j.message] : [])].join("; ");
   if (typeof A === "function" || A?.email && !A?.auth) {
     // legacy test shim: client(cfg, fetch, tokenFn)
     const cfg = A, tokenFn = arguments.length >= 3 ? arguments[2] : () => jiraToken(cfg);
@@ -43,7 +44,7 @@ export function client(A, fetchFn = fetch) {
     return async (m, path, body) => {
       const t = typeof tokenFn === "function" ? tokenFn() : tokenFn; if (!t) throw new Error("no Jira token in the Keychain (holding jira connect)");
       const r = await fetchFn(path.startsWith("@agile") ? `${site}/rest/agile/1.0${path.slice(6)}` : `${site}/rest/api/3${path}`, { method: m, headers: { Authorization: "Basic " + Buffer.from(`${cfg.email}:${t}`).toString("base64"), "Content-Type": "application/json", Accept: "application/json" }, body: body && JSON.stringify(body) });
-      if (!r.ok) { let d = ""; try { const j = await r.json(); d = (j.errorMessages ?? []).concat(Object.values(j.errors ?? {})).join("; "); } catch {} throw new Error(`Jira ${m} ${path.split("?")[0]} -> ${r.status}${d ? `: ${d}` : ""}`); }
+      if (!r.ok) { let d = ""; try { d = errorDetail(await r.json()); } catch {} throw new Error(`Jira ${m} ${path.split("?")[0]} -> ${r.status}${d ? `: ${d}` : ""}`); }
       return r.status === 204 ? null : r.json();
     };
   }
@@ -56,7 +57,7 @@ export function client(A, fetchFn = fetch) {
       await A.refreshAuth();
       r = await fetchFn(url, { ...init, headers: { ...init.headers, Authorization: A.auth() } });
     }
-    if (!r.ok) { let d = ""; try { const j = await r.json(); d = (j.errorMessages ?? []).concat(Object.values(j.errors ?? {})).join("; "); } catch {} throw new Error(`Jira ${m} ${path.split("?")[0]} -> ${r.status}${d ? `: ${d}` : ""}`); }
+    if (!r.ok) { let d = ""; try { d = errorDetail(await r.json()); } catch {} throw new Error(`Jira ${m} ${path.split("?")[0]} -> ${r.status}${d ? `: ${d}` : ""}`); }
     return r.status === 204 ? null : r.json();
   };
 }
