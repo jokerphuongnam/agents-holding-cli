@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { planOneStatusPerColumn, verifyOneStatusPerColumn } from './jira-columns.mjs';
+import { client } from './jira.mjs';
 import { requestWithAccountPool } from './jira-account-pool.mjs';
 const statuses = [
   { id: '1', name: 'To Do', statusCategory: { key: 'new' } },
@@ -22,7 +23,7 @@ const good = { ...config, columnConfig: { columns: plan.desired.map((s) => ({ na
 assert.equal(verifyOneStatusPerColumn(good, statuses).ok, true);
 const tried = [];
 const value = await requestWithAccountPool({
-  site: 'https://jira.example.com/',
+  site: 'jira.example.com',
   accounts: [
     { account: 'wrong', active: true, resources: [{ url: 'https://jira.example.com' }] },
     { account: 'right', resources: [{ url: 'https://jira.example.com/' }] },
@@ -44,4 +45,8 @@ await assert.rejects(requestWithAccountPool({
   requestForAccount: async () => async () => { throw new Error('Jira GET -> 401: scope does not match'); },
   fallbackRequest: async () => 'fallback', method: 'GET', path: '/board',
 }), /Jira GET -> 401: scope does not match/);
+const failedJiraClient = client({ site: 'https://jira.example.com', email: 'test@example.com' }, async () => ({
+  ok: false, status: 401, json: async () => ({ code: 401, message: 'Unauthorized; scope does not match' }),
+}), 'token');
+await assert.rejects(failedJiraClient('GET', '@agile/board/4/configuration'), /Unauthorized; scope does not match/);
 console.log('jira_columns_test: preview, categories, mapping, and readback verification pass');
