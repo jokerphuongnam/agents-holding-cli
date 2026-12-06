@@ -13,7 +13,7 @@ import { pathToFileURL } from "node:url";
 import { adfText, jiraToken, WORK_LABEL, isAgentText } from "./lean.mjs";
 import { load as loadReg } from "./registry.mjs";
 import { readFileSync as readFileSync_AH } from "node:fs";
-import { planOneStatusPerColumn, verifyOneStatusPerColumn, privateColumnsPayload, boardColumnSignature, currentPrivateColumns, applyOneStatusPerColumn } from "./jira-columns.mjs";
+import { planBoardLayout, verifyBoardLayout, oneStatusPerColumnLayout, privateColumnsPayload, boardColumnSignature, currentPrivateColumns, applyBoardLayout } from "./jira-columns.mjs";
 import { requestWithAccountPool } from "./jira-account-pool.mjs";
 const AH_CLIENT_VERSION = (() => { try { return readFileSync_AH(new URL("./VERSION", import.meta.url), "utf8").trim(); } catch { return "0"; } })();
 
@@ -165,7 +165,7 @@ export async function main(argv, { home = homedir(), cwd = process.cwd(), fetchF
   const a = [...argv]; let project = null; const i = a.indexOf("--project"); if (i >= 0) { project = a[i + 1]; a.splice(i, 2); }
   const cmd = a.shift();
   const keyOf = (k) => String(k ?? "").toUpperCase();
-  const b = () => pickBoard(loadReg(home), cwd, project, (() => { const i = process.argv.indexOf("--company"); return i >= 0 ? process.argv[i + 1] : null; })());
+  const b = () => pickBoard(loadReg(home) ?? { projects: [] }, cwd, project, (() => { const i = process.argv.indexOf("--company"); return i >= 0 ? process.argv[i + 1] : null; })());
   let req;
   if (token) {
     // Unit-test / injected token path (Basic against site in jira.json or placeholder).
@@ -181,8 +181,12 @@ export async function main(argv, { home = homedir(), cwd = process.cwd(), fetchF
   switch (cmd) {
     case "columns": {
       const action = a.shift(); const boardId = a.shift();
-      if (!["plan", "verify", "apply", "restore"].includes(action) || !/^\d+$/.test(String(boardId ?? ""))) throw new Error("usage: holding jira columns plan|verify|apply|restore <board-id> --project KEY");
-      if (["plan", "verify", "apply"].includes(action) && !a.includes("--one-per-status")) throw new Error("select an explicit layout: --one-per-status");
+      if (!["plan", "verify", "apply", "restore"].includes(action) || !/^\d+$/.test(String(boardId ?? ""))) throw new Error("usage: holding jira columns plan|verify|apply|restore <board-id> --project KEY (--one-per-status | --layout FILE)");
+      const onePerStatus = a.includes("--one-per-status"); const layoutIndex = a.indexOf("--layout"); const layoutPath = layoutIndex >= 0 ? a[layoutIndex + 1] : null;
+      if (layoutIndex >= 0 && (!layoutPath || layoutPath.startsWith("--"))) throw new Error("pass a JSON file after --layout");
+      if (onePerStatus && layoutPath) throw new Error("choose one layout source: --one-per-status or --layout FILE");
+      if (["plan", "verify", "apply"].includes(action) && !onePerStatus && !layoutPath) throw new Error("select a layout: --one-per-status or --layout FILE");
+      if (layoutPath && !existsSync(layoutPath)) throw new Error(`layout file not found: ${layoutPath}`);
       if (["apply", "restore"].includes(action) && !a.includes("--confirm")) throw new Error(`Jira board columns replace the full mapping and regenerate internal column IDs. Review the plan/backup, then rerun with --confirm to ${action}.`);
       const projectKey = project ?? (() => { const j = a.indexOf("--project"); return j >= 0 ? a[j + 1] : null; })();
       if (!projectKey) throw new Error("pass --project KEY so statuses are scoped explicitly");
@@ -230,20 +234,21 @@ export async function main(argv, { home = homedir(), cwd = process.cwd(), fetchF
         if (!ok) process.exitCode = 1;
         return result;
       }
-      const plan = planOneStatusPerColumn(config, unique);
+      let desiredLayout = onePerStatus ? oneStatusPerColumnLayout(unique) : JSON.parse(readFileSync(layoutPath, "utf8"));
+      const plan = planBoardLayout(config, unique, desiredLayout);
+      if (action === "apply" && !plan.layout_valid) throw new Error(`layout leaves active project statuses unassigned: ${plan.changes.unassigned_statuses.map((x) => `${x.name} (${x.id})`).join(", ")}; map each status or explicitly list it in hidden_status_ids`);
       if (action === "plan") {
         plan.apply = { supported: true, method: "PUT /rest/greenhopper/1.0/rapidviewconfig/columns", requires_confirmation: true, compatibility: "Undocumented Jira GreenHopper endpoint; it replaces all columns and regenerates column IDs. The CLI saves a local backup and verifies the result." };
         out(JSON.stringify(plan, null, 2));
         return plan;
       }
       if (action === "verify") {
-        const result = verifyOneStatusPerColumn(config, unique);
+        const result = verifyBoardLayout(config, unique, desiredLayout);
         out(JSON.stringify(result, null, 2));
         if (!result.ok) process.exitCode = 1;
         return result;
       }
 
-      if (!["scrum", "kanban"].includes(String(config.type ?? "").toLowerCase())) throw new Error(`automatic apply supports Scrum/Kanban boards; board ${boardId} reports type ${config.type ?? "unknown"}; no change was made`);
       const backupPayload = privateColumnsPayload(config, boardId, currentPrivateColumns(config));
       const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
       const backupDir = join(home, ".config/agents-holding/jira/board-column-backups");
@@ -251,8 +256,8 @@ export async function main(argv, { home = homedir(), cwd = process.cwd(), fetchF
       const backupPath = join(backupDir, `${projectKey.toLowerCase()}-${boardId}-${timestamp}.json`);
       const backup = { board_id: Number(boardId), project_key: String(projectKey).toUpperCase(), board_name: config.name, site: b().site, created_at: new Date().toISOString(), column_signature: boardColumnSignature(config), payload: backupPayload };
       writeFileSync(backupPath, `${JSON.stringify(backup, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-      const result = await applyOneStatusPerColumn({
-        config, statuses: unique, boardId, backupPath,
+      const result = await applyBoardLayout({
+        config, statuses: unique, boardId, layout: desiredLayout, backupPath,
         writeConfig: (payload) => accountPoolRequest("PUT", "@greenhopper/rapidviewconfig/columns", payload),
         readConfig: () => accountPoolRequest("GET", `@agile/board/${boardId}/configuration`),
       });
