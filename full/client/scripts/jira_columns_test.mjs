@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { planOneStatusPerColumn, verifyOneStatusPerColumn } from './jira-columns.mjs';
+import { planOneStatusPerColumn, verifyOneStatusPerColumn, privateColumnsPayload, boardColumnSignature, currentPrivateColumns, applyOneStatusPerColumn } from './jira-columns.mjs';
 import { client } from './jira.mjs';
 import { requestWithAccountPool } from './jira-account-pool.mjs';
 const statuses = [
@@ -21,6 +21,27 @@ assert.deepEqual(plan.category_counts, { new: 1, indeterminate: 1, done: 2, unkn
 assert.equal(verifyOneStatusPerColumn(config, statuses).ok, false);
 const good = { ...config, columnConfig: { columns: plan.desired.map((s) => ({ name: s.name, statuses: [{ id: s.status_ids[0] }] })) } };
 assert.equal(verifyOneStatusPerColumn(good, statuses).ok, true);
+const privatePayload = privateColumnsPayload({ estimation: { type: 'field', field: { fieldId: 'customfield_1' } } }, 5, plan.desired);
+assert.equal(privatePayload.rapidViewId, 5);
+assert.equal(privatePayload.currentStatisticsField.id, 'customfield_1');
+assert.deepEqual(privatePayload.mappedColumns.map((c) => c.mappedStatuses), [[{ id: '1' }], [{ id: '2' }], [{ id: '4' }], [{ id: '3' }]]);
+assert.equal(boardColumnSignature(config), boardColumnSignature({ ...config, columnConfig: { columns: currentPrivateColumns(config).map((c) => ({ name: c.name, statuses: c.status_ids.map((id) => ({ id })) })) } }));
+const configFromPayload = (payload) => ({ ...config, estimation: config.estimation, columnConfig: { columns: payload.mappedColumns.map((c) => ({ name: c.name, statuses: c.mappedStatuses })) } });
+let appliedConfig = config;
+const applied = await applyOneStatusPerColumn({
+  config, statuses, boardId: 5, backupPath: '/tmp/board-backup.json',
+  writeConfig: async (payload) => { appliedConfig = configFromPayload(payload); },
+  readConfig: async () => appliedConfig,
+});
+assert.equal(applied.applied, true);
+assert.equal(verifyOneStatusPerColumn(appliedConfig, statuses).ok, true);
+let rollbackConfig = config; let writeCount = 0;
+await assert.rejects(applyOneStatusPerColumn({
+  config, statuses, boardId: 5, backupPath: '/tmp/board-backup.json',
+  writeConfig: async (payload) => { writeCount++; rollbackConfig = configFromPayload(writeCount === 1 ? { ...payload, mappedColumns: [{ name: 'wrong', mappedStatuses: [] }] } : payload); },
+  readConfig: async () => rollbackConfig,
+}), /previous board mapping was restored/);
+assert.equal(writeCount, 2);
 const tried = [];
 const value = await requestWithAccountPool({
   site: 'jira.example.com',
@@ -62,4 +83,13 @@ const failedJiraClient = client({ site: 'https://jira.example.com', email: 'test
   ok: false, status: 401, json: async () => ({ code: 401, message: 'Unauthorized; scope does not match' }),
 }), 'token');
 await assert.rejects(failedJiraClient('GET', '@agile/board/4/configuration'), /Unauthorized; scope does not match/);
+let privateRequest;
+const oauthClient = client({ agile: 'https://api.atlassian.com/ex/jira/cloud/rest/agile/1.0', jira: 'https://api.atlassian.com/ex/jira/cloud/rest/api/3', auth: () => 'Bearer test' }, async (url, init) => {
+  privateRequest = { url, method: init.method, body: JSON.parse(init.body) };
+  return { ok: true, status: 200, json: async () => ({ ok: true }) };
+});
+await oauthClient('PUT', '@greenhopper/rapidviewconfig/columns', privatePayload);
+assert.equal(privateRequest.url, 'https://api.atlassian.com/ex/jira/cloud/rest/greenhopper/1.0/rapidviewconfig/columns');
+assert.equal(privateRequest.method, 'PUT');
+assert.equal(privateRequest.body.rapidViewId, 5);
 console.log('jira_columns_test: preview, categories, mapping, and readback verification pass');

@@ -1,5 +1,5 @@
-// Read-only Jira board column planner/verifier. Jira exposes board configuration
-// reads but no public write endpoint for column mappings.
+// Planner/verifier for Jira board columns. Jira exposes no public write endpoint;
+// the CLI's apply path uses the undocumented GreenHopper columns endpoint.
 const referenceOrder = [
   "To Do", "BA Question", "Product Work", "Planned",
   "Pre Work", "Working", "QC", "Ready Testing on Integration",
@@ -57,4 +57,59 @@ export function verifyOneStatusPerColumn(config, statuses) {
   }
   return { ok: violations.length === 0 && !plan.changes.order_change_required, board_id: plan.board_id, board_name: plan.board_name, violations,
     actual_order: plan.current.map((c) => c.name), desired_order: plan.desired.map((c) => c.name), category_counts: plan.category_counts, category_note: plan.category_note };
+}
+
+export function privateColumnsPayload(config, boardId, columns) {
+  const fieldId = config?.estimation?.type === "field" ? config.estimation.field?.fieldId : null;
+  return {
+    currentStatisticsField: { id: fieldId ?? "none_" },
+    rapidViewId: Number(boardId),
+    mappedColumns: columns.map((column) => ({
+      name: column.name,
+      mappedStatuses: column.status_ids.map((id) => ({ id: String(id) })),
+      isKanPlanColumn: false,
+    })),
+  };
+}
+
+export function boardColumnSignature(config) {
+  return JSON.stringify((config?.columnConfig?.columns ?? []).map((column) => ({
+    name: String(column.name ?? ""),
+    status_ids: (column.statuses ?? []).map((status) => String(status.id)),
+  })));
+}
+
+export function currentPrivateColumns(config) {
+  return (config?.columnConfig?.columns ?? []).map((column) => ({
+    name: column.name,
+    status_ids: (column.statuses ?? []).map((status) => String(status.id)),
+  }));
+}
+
+export async function applyOneStatusPerColumn({ config, statuses, boardId, backupPath, writeConfig, readConfig }) {
+  const plan = planOneStatusPerColumn(config, statuses);
+  const originalSignature = boardColumnSignature(config);
+  const backupPayload = privateColumnsPayload(config, boardId, currentPrivateColumns(config));
+  const rollback = async (cause) => {
+    try {
+      await writeConfig(backupPayload);
+      const restored = await readConfig();
+      if (boardColumnSignature(restored) !== originalSignature) throw new Error("rollback readback did not match the saved mapping");
+    } catch (error) {
+      throw new Error(`Apply failed (${cause}); automatic rollback failed (${error.message}). Recover with the saved backup: ${backupPath}`);
+    }
+    throw new Error(`Apply failed (${cause}); the previous board mapping was restored. Backup: ${backupPath}`);
+  };
+
+  try {
+    await writeConfig(privateColumnsPayload(config, boardId, plan.desired));
+  } catch (error) {
+    return rollback(error.message);
+  }
+  let updated;
+  try { updated = await readConfig(); }
+  catch (error) { return rollback(`readback failed: ${error.message}`); }
+  const verification = verifyOneStatusPerColumn(updated, statuses);
+  if (!verification.ok) return rollback("readback did not match the requested one-status-per-column layout");
+  return { applied: true, board_id: Number(boardId), board_name: updated.name, desired_columns: plan.desired.length, verification, backup_path: backupPath };
 }
