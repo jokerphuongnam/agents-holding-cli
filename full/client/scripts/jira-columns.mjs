@@ -1,22 +1,23 @@
 // Planner/verifier for Jira board columns. Jira exposes no public write endpoint;
 // the CLI's apply path uses the undocumented GreenHopper columns endpoint.
 const referenceOrder = [
-  "To Do", "BA Question", "Product Work", "Planned",
+  "To Do", "In Progress", "BA Question", "Product Work", "Planned",
   "Pre Work", "Working", "QC", "Ready Testing on Integration",
   "Verified on Integration", "Ready Testing on Develop", "Verified on Develop",
-  "In Review", "Blocked", "Reopened", "In Progress", "Done", "Closed",
+  "In Review", "Blocked", "Reopened", "Closed", "Done",
 ];
 const referenceRank = new Map(referenceOrder.map((name, index) => [name.toLowerCase(), index]));
 const categoryRank = { new: 0, indeterminate: 1, done: 2 };
+const unmatchedAnchor = { new: 0.5, indeterminate: 6.5, done: 15.5 };
 const compareStatuses = (a, b) => {
+  const nameA = String(a.name ?? ""); const nameB = String(b.name ?? "");
   const ca = String(a.statusCategory?.key ?? "unknown").toLowerCase();
   const cb = String(b.statusCategory?.key ?? "unknown").toLowerCase();
-  const categoryDifference = (categoryRank[ca] ?? 3) - (categoryRank[cb] ?? 3);
-  if (categoryDifference) return categoryDifference;
-  const nameA = String(a.name ?? ""); const nameB = String(b.name ?? "");
-  const rankA = referenceRank.get(nameA.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
-  const rankB = referenceRank.get(nameB.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
-  return rankA - rankB || nameA.localeCompare(nameB, undefined, { sensitivity: "base" });
+  const rankA = referenceRank.get(nameA.toLowerCase()) ?? unmatchedAnchor[ca] ?? 8.5;
+  const rankB = referenceRank.get(nameB.toLowerCase()) ?? unmatchedAnchor[cb] ?? 8.5;
+  return rankA - rankB
+    || (categoryRank[ca] ?? 3) - (categoryRank[cb] ?? 3)
+    || nameA.localeCompare(nameB, undefined, { sensitivity: "base" });
 };
 
 export function normalizeBoardColumns(config, statuses) {
