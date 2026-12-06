@@ -805,7 +805,11 @@ async function leanModel(kind, issue, stage, prompt, role = null, context = null
     // only executable binding is the local repo's staff.<role>.command.
     staff: { ...(localCfg.staff ?? {}), ...repoStaff },
     providers: { ...(localCfg.providers ?? {}), ...(runSettings.providers ?? {}) },
-  }, text, role, stageModel: stageModels[stage] ?? null });
+  }, text, role,
+    // Habit distillation is a background company-level call, not the Jira
+    // stage owner. A server stage model may belong to an old provider (for
+    // example Grok) after this company has moved its staff to Codex.
+    stageModel: kind === "habits" ? null : stageModels[stage] ?? null });
   const localStaff = rsv.binding ?? {};
   if (localStaff.skills?.length) context = [context, `LOCAL STAFF SKILLS (${role}): ${localStaff.skills.map((s) => typeof s === "string" ? s : `${s.provider ?? "local"}/${s.name ?? s.id ?? "skill"}`).join(", ")}`].filter(Boolean).join("\n\n");
   if (localStaff.skills?.length) {
