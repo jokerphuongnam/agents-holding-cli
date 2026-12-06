@@ -14,6 +14,7 @@ import { adfText, jiraToken, WORK_LABEL, isAgentText } from "./lean.mjs";
 import { load as loadReg } from "./registry.mjs";
 import { readFileSync as readFileSync_AH } from "node:fs";
 import { planOneStatusPerColumn, verifyOneStatusPerColumn } from "./jira-columns.mjs";
+import { requestWithAccountPool } from "./jira-account-pool.mjs";
 const AH_CLIENT_VERSION = (() => { try { return readFileSync_AH(new URL("./VERSION", import.meta.url), "utf8").trim(); } catch { return "0"; } })();
 
 const clip = (s, n) => { s = String(s ?? "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
@@ -178,9 +179,25 @@ export async function main(argv, { home = homedir(), cwd = process.cwd(), fetchF
       if (!a.includes("--one-per-status")) throw new Error("select an explicit layout: --one-per-status");
       const projectKey = project ?? (() => { const j = a.indexOf("--project"); return j >= 0 ? a[j + 1] : null; })();
       if (!projectKey) throw new Error("pass --project KEY so statuses are scoped explicitly");
+      const accountPoolRequest = async (method, path) => {
+        const O = await import("./oauth.mjs");
+        const { atlassianToken } = await import("./attach.mjs");
+        const accounts = O.accounts("atlassian");
+        return requestWithAccountPool({
+          accounts,
+          site: b().site,
+          method,
+          path,
+          fallbackRequest: req,
+          requestForAccount: async (account) => {
+            const A = await atlassianToken(home, { account, site: b().site });
+            return A ? client(A, fetchFn) : null;
+          },
+        });
+      };
       const [config, statusRows] = await Promise.all([
-        req("GET", `@agile/board/${boardId}/configuration`),
-        req("GET", `/project/${encodeURIComponent(projectKey)}/statuses`),
+        accountPoolRequest("GET", `@agile/board/${boardId}/configuration`),
+        accountPoolRequest("GET", `/project/${encodeURIComponent(projectKey)}/statuses`),
       ]);
       const statuses = (statusRows ?? []).flatMap((type) => type.statuses ?? []);
       const unique = [...new Map(statuses.map((s) => [String(s.id), s])).values()];

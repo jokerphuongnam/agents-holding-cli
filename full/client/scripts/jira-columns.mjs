@@ -1,5 +1,24 @@
 // Read-only Jira board column planner/verifier. Jira exposes board configuration
 // reads but no public write endpoint for column mappings.
+const referenceOrder = [
+  "To Do", "BA Question", "Product Work", "Planned",
+  "Pre Work", "Working", "QC", "Ready Testing on Integration",
+  "Verified on Integration", "Ready Testing on Develop", "Verified on Develop",
+  "In Review", "Blocked", "Reopened", "In Progress", "Done", "Closed",
+];
+const referenceRank = new Map(referenceOrder.map((name, index) => [name.toLowerCase(), index]));
+const categoryRank = { new: 0, indeterminate: 1, done: 2 };
+const compareStatuses = (a, b) => {
+  const ca = String(a.statusCategory?.key ?? "unknown").toLowerCase();
+  const cb = String(b.statusCategory?.key ?? "unknown").toLowerCase();
+  const categoryDifference = (categoryRank[ca] ?? 3) - (categoryRank[cb] ?? 3);
+  if (categoryDifference) return categoryDifference;
+  const nameA = String(a.name ?? ""); const nameB = String(b.name ?? "");
+  const rankA = referenceRank.get(nameA.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
+  const rankB = referenceRank.get(nameB.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
+  return rankA - rankB || nameA.localeCompare(nameB, undefined, { sensitivity: "base" });
+};
+
 export function normalizeBoardColumns(config, statuses) {
   const columns = config?.columnConfig?.columns ?? [];
   const byId = new Map((statuses ?? []).map((s) => [String(s.id), s]));
@@ -13,7 +32,7 @@ export function normalizeBoardColumns(config, statuses) {
 export function planOneStatusPerColumn(config, statuses) {
   const current = normalizeBoardColumns(config, statuses);
   const active = [...new Map((statuses ?? []).map((s) => [String(s.id), s])).values()]
-    .sort((a, b) => String(a.name).localeCompare(String(b.name), undefined, { sensitivity: "base" }));
+    .sort(compareStatuses);
   const desired = active.map((s) => ({ name: s.name, status_ids: [String(s.id)], category: s.statusCategory?.key ?? null }));
   const desiredIds = new Set(active.map((s) => String(s.id)));
   const currentIds = new Set(current.mapped.keys());
