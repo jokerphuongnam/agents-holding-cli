@@ -12,7 +12,7 @@ usage: holding <noun> <verb> [args]   (chat: /<noun> <verb> ...; no verb = list/
   jira attach <KEY> <file...> [--account ID] | jira account add --account NAME | jira account list|status [NAME]|logout NAME | figma connect [--switch] | figma status | figma logout | figma export <url> [--out f.png] [--attach KEY] | atlassian connect [--account ID] | atlassian status [--account ID] | confluence page get|create|update <SPACE> "<title>" [--file md] [--attach png] [--account ID]
   codegraph list|detect|status|use <name>|clear   code-graph backend (per company; auto-detect + prism fallback)
   dependency add|list|update|remove <link>   skill-pack git deps (~/.agents-holding/packs; company stores a reference only)
-  update            update the client: scripts, agent configs + sandbox profiles, slash commands, restart the Jira Listener (safe to rerun; chat: /holding update)
+  update            update client scripts, the authorized Holding System + templates, agent configs, slash commands, and Jira Listener (safe to rerun; chat: /holding update)
   skill private <name> | skill public <name>   set custom skill visibility (new skills default public)
   role private <name> | role public <name>     private roles never sync (process steps → private-role-<hash>)
   process private <name> | process public <name>  private processes stay local; public structure may sync
