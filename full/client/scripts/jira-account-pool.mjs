@@ -1,0 +1,28 @@
+const siteKey = (value) => String(value ?? "").replace(/\/$/, "").toLowerCase();
+const authFailure = (error) => /(?:->\s*(?:401|403)\b|JIRA_AUTH_EXPIRED)/.test(String(error?.message ?? error));
+
+// Keep account failures quiet until every connected account for this site has
+// been tried. If all failures are identical, report the shared cause once.
+export async function requestWithAccountPool({ accounts = [], site, requestForAccount, fallbackRequest, method, path }) {
+  const siteId = siteKey(site);
+  const candidates = accounts
+    .filter((x) => !x.resources?.length || x.resources.some((r) => siteKey(r.url) === siteId))
+    .sort((a, b) => Number(Boolean(b.active)) - Number(Boolean(a.active)));
+  if (!candidates.length) return fallbackRequest(method, path);
+
+  const failures = [];
+  for (const item of candidates) {
+    try {
+      const request = await requestForAccount(item.account);
+      if (!request) continue;
+      return await request(method, path);
+    } catch (error) {
+      if (!authFailure(error)) throw error;
+      failures.push({ account: item.account, reason: String(error.message ?? error) });
+    }
+  }
+  if (!failures.length) return fallbackRequest(method, path);
+  const reasons = [...new Set(failures.map((x) => x.reason))];
+  if (reasons.length === 1) throw new Error(reasons[0]);
+  throw new Error(`Jira request failed for all connected accounts on ${site}:\n${failures.map((x) => `- ${x.account}: ${x.reason}`).join("\n")}`);
+}
