@@ -39,6 +39,19 @@ const value = await requestWithAccountPool({
 });
 assert.equal(value, 'ok');
 assert.deepEqual(tried, ['wrong', 'right']);
+const legacyValue = await requestWithAccountPool({
+  site: 'jira.example.com',
+  accounts: [
+    { account: 'oauth', active: true, resources: [{ url: 'https://jira.example.com' }] },
+    { account: 'legacy API token', legacy: true, resources: [{ url: 'jira.example.com' }] },
+  ],
+  requestForAccount: async (account, item) => async () => {
+    if (!item.legacy) throw new Error('Jira GET -> 401: scope does not match');
+    return account;
+  },
+  fallbackRequest: async () => 'fallback', method: 'GET', path: '/board',
+});
+assert.equal(legacyValue, 'legacy API token');
 await assert.rejects(requestWithAccountPool({
   site: 'https://jira.example.com',
   accounts: [{ account: 'a' }, { account: 'b' }],

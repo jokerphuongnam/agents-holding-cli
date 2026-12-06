@@ -184,13 +184,21 @@ export async function main(argv, { home = homedir(), cwd = process.cwd(), fetchF
         const O = await import("./oauth.mjs");
         const { atlassianToken } = await import("./attach.mjs");
         const accounts = O.accounts("atlassian");
+        let legacyConfig = null; let legacyToken = null;
+        try {
+          legacyConfig = JSON.parse(readFileSync(join(home, ".config/agents-holding/jira.json"), "utf8"));
+          const hostKey = (value) => String(value ?? "").replace(/^https?:\/\//i, "").replace(/\/$/, "").toLowerCase();
+          if (hostKey(legacyConfig.site) === hostKey(b().site)) legacyToken = jiraToken(legacyConfig);
+        } catch {}
+        if (legacyToken) accounts.push({ account: "legacy API token", active: false, legacy: true, resources: [{ url: legacyConfig.site }] });
         return requestWithAccountPool({
           accounts,
           site: b().site,
           method,
           path,
           fallbackRequest: req,
-          requestForAccount: async (account) => {
+          requestForAccount: async (account, item) => {
+            if (item.legacy) return client(legacyConfig, fetchFn, legacyToken);
             const A = await atlassianToken(home, { account, site: b().site });
             return A ? client(A, fetchFn) : null;
           },

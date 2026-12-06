@@ -16,7 +16,7 @@ export async function requestWithAccountPool({ accounts = [], site, requestForAc
   const failures = [];
   for (const item of candidates) {
     try {
-      const request = await requestForAccount(item.account);
+      const request = await requestForAccount(item.account, item);
       if (!request) continue;
       return await request(method, path);
     } catch (error) {
