@@ -23,7 +23,7 @@ const good = { ...config, columnConfig: { columns: plan.desired.map((s) => ({ na
 assert.equal(verifyOneStatusPerColumn(good, statuses).ok, true);
 const privatePayload = privateColumnsPayload({ estimation: { type: 'field', field: { fieldId: 'customfield_1' } } }, 5, plan.desired);
 assert.equal(privatePayload.rapidViewId, 5);
-assert.equal(privatePayload.currentStatisticsField.id, 'customfield_1');
+assert.equal(privatePayload.currentStatisticsField.id, 'none_', 'GreenHopper statistics selector is independent of board estimation');
 assert.deepEqual(privatePayload.mappedColumns.map((c) => c.mappedStatuses), [[{ id: '1' }], [{ id: '2' }], [{ id: '4' }], [{ id: '3' }]]);
 assert.equal(boardColumnSignature(config), boardColumnSignature({ ...config, columnConfig: { columns: currentPrivateColumns(config).map((c) => ({ name: c.name, statuses: c.status_ids.map((id) => ({ id })) })) } }));
 const configFromPayload = (payload) => ({ ...config, estimation: config.estimation, columnConfig: { columns: payload.mappedColumns.map((c) => ({ name: c.name, statuses: c.mappedStatuses })) } });

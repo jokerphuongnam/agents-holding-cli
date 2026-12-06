@@ -60,9 +60,10 @@ export function verifyOneStatusPerColumn(config, statuses) {
 }
 
 export function privateColumnsPayload(config, boardId, columns) {
-  const fieldId = config?.estimation?.type === "field" ? config.estimation.field?.fieldId : null;
   return {
-    currentStatisticsField: { id: fieldId ?? "none_" },
+    // GreenHopper expects its own statistic selector; the public board
+    // estimation field (for example Story Points) is a different setting.
+    currentStatisticsField: { id: "none_" },
     rapidViewId: Number(boardId),
     mappedColumns: columns.map((column) => ({
       name: column.name,
