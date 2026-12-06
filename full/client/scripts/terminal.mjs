@@ -109,6 +109,29 @@ export function terminalScopeMatches(session, { company, repo } = {}) {
   if (!repo) return true;
   try { return realpathSync(resolve(repo)) === session.repo; } catch { return false; }
 }
+function probePty(session, timeoutMs = 2000) {
+  return new Promise((resolve) => {
+    if (!session?.socket || !session?.token) return resolve({ ok: false, reason: "missing socket or auth metadata" });
+    const c = createConnection(session.socket); let done = false, buffer = "";
+    const finish = (result) => { if (done) return; done = true; clearTimeout(timer); c.destroy(); resolve(result); };
+    const timer = setTimeout(() => finish({ ok: false, reason: "status probe timed out" }), timeoutMs);
+    c.on("connect", () => c.write(JSON.stringify({ op: "status", token: session.token }) + "\n"));
+    c.on("data", (chunk) => {
+      buffer += chunk.toString();
+      for (const line of buffer.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const state = JSON.parse(line);
+          if (state.session_id !== session.session_id) return finish({ ok: false, reason: `socket belongs to ${state.session_id ?? "an unknown session"}` });
+          if (state.status !== "connected") return finish({ ok: false, reason: `PTY reports ${state.status ?? "unknown"}` });
+          return finish({ ok: true, heartbeat_at: state.heartbeat_at });
+        } catch {}
+      }
+    });
+    c.on("error", (error) => finish({ ok: false, reason: `${error.code ?? "socket error"}: ${error.message}` }));
+    c.on("close", () => { if (!done) finish({ ok: false, reason: "socket closed without status" }); });
+  });
+}
 if (cmd === "register") {
   const rp = val("--repo") || process.cwd(); let repoPath = rp;
   if (!existsSync(repoPath)) { try { const hit = Registry.load(homedir()).projects.find((p) => p.name === rp || p.path === rp); repoPath = hit?.path ?? rp; } catch {} }
@@ -150,9 +173,15 @@ if (cmd === "register") {
   const xs = id ? [requireSession(id, scope)] : Object.values(db).filter((s) => s.company === scope.company && (!scope.repo || s.repo === scope.repo));
   if (!xs.length) { console.log("no terminal sessions"); process.exit(0); }
   for (const s of xs) {
-    if (s.status === "connected" && s.socket && !existsSync(s.socket)) s.status = "disconnected";
+    let ipc = "";
+    if (s.status === "connected" && s.socket) {
+      const probe = await probePty(s);
+      s.status = probe.ok ? "connected" : "disconnected";
+      if (probe.ok && probe.heartbeat_at) s.heartbeat_at = probe.heartbeat_at;
+      else ipc = ` IPC=${probe.reason}`;
+    }
     if (expired(s) && s.status === "connected") s.status = "expired";
-    console.log(`${s.session_id} ${s.status} repo=${s.repo} cwd=${s.cwd} user=${s.user_id} device=${s.device_id} expires=${s.expires_at}`);
+    console.log(`${s.session_id} ${s.status}${s.socket ? ` transport=${s.transport ?? "socket"}` : ""}${ipc} repo=${s.repo} cwd=${s.cwd} user=${s.user_id} device=${s.device_id} expires=${s.expires_at}`);
   }
   save(db);
 } else if (cmd === "cancel") {

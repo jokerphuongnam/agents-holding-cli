@@ -26,6 +26,29 @@ function sessions() {
 }
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function probeTerminal(session, timeoutMs = 2000) {
+  return new Promise((resolve) => {
+    if (!session?.socket || !session?.token) return resolve({ ok: false, reason: "missing socket or auth metadata" });
+    const socket = createConnection(session.socket); let done = false, buffer = "";
+    const finish = (result) => { if (done) return; done = true; clearTimeout(timer); try { socket.destroy(); } catch {} resolve(result); };
+    const timer = setTimeout(() => finish({ ok: false, reason: "terminal IPC health probe timed out" }), timeoutMs);
+    socket.on("connect", () => socket.write(JSON.stringify({ op: "status", token: session.token }) + "\n"));
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString();
+      for (const line of buffer.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const state = JSON.parse(line);
+          if (state.session_id !== session.session_id) return finish({ ok: false, reason: `socket belongs to ${state.session_id ?? "an unknown session"}` });
+          if (state.status !== "connected") return finish({ ok: false, reason: `PTY reports ${state.status ?? "unknown"}` });
+          finish({ ok: true, heartbeat_at: state.heartbeat_at }); return;
+        } catch {}
+      }
+    });
+    socket.on("error", (error) => finish({ ok: false, reason: `${error.code ?? "socket error"}: ${error.message}` }));
+    socket.on("close", () => { if (!done) finish({ ok: false, reason: "terminal IPC closed without a status response" }); });
+  });
+}
 function normalizeCommand(command, repo) {
   let value = String(command ?? "").trim();
   // A QC command and a manual dispatch may spell the same working directory
@@ -69,16 +92,20 @@ async function waitForJob(session, jobId, command, timeoutMs = 0) {
   }
 }
 
-export function selectAvailableTerminal({ company, repo } = {}) {
-  if (!company || !repo) return null;
+export function availableTerminals({ company, repo } = {}) {
+  if (!company || !repo) return [];
   let scopedRepo;
-  try { scopedRepo = realpathSync(repo); } catch { return null; }
-  return Object.values(sessions()).filter((s) => s.status === "connected" && s.socket && s.token &&
-    s.company === company && s.repo === scopedRepo &&
-    s.heartbeat_at && Date.now() - timeMs(s.heartbeat_at) < 90000 &&
-    existsSync(s.socket))
-    .sort((a, b) => timeMs(b.heartbeat_at) - timeMs(a.heartbeat_at))[0] ?? null;
+  try { scopedRepo = realpathSync(repo); } catch { return []; }
+  const seen = new Set();
+  return Object.values(sessions()).filter((s) => {
+    const key = `${s.session_id ?? ""}\n${s.socket ?? ""}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return s.status === "connected" && s.socket && s.token && s.company === company && s.repo === scopedRepo &&
+      s.heartbeat_at && Date.now() - timeMs(s.heartbeat_at) < 90000 && existsSync(s.socket);
+  }).sort((a, b) => timeMs(b.heartbeat_at) - timeMs(a.heartbeat_at));
 }
+export function selectAvailableTerminal(scope = {}) { return availableTerminals(scope)[0] ?? null; }
 
 // A terminal check may legitimately run for hours (large integration suites,
 // device/UI tests). `timeoutMs=0` means no wall-clock timeout; disconnect and
@@ -156,4 +183,23 @@ export function dispatchTerminal(session, command, timeoutMs = 0) {
     if (terminalQueues.get(socketKey) === run) terminalQueues.delete(socketKey);
   }).catch(() => {});
   return run;
+}
+
+/** Validate every registered candidate over IPC; a recent heartbeat and a
+ * socket pathname can outlive the PTY that owned that socket. */
+export async function dispatchAvailableTerminal(scope, command, timeoutMs = 0) {
+  const candidates = availableTerminals(scope);
+  if (!candidates.length) return { status: "blocked", reason: `no registered terminal for company=${scope?.company ?? "<unknown>"} repo=${scope?.repo ?? "<unknown>"}`, attempts: [] };
+  const attempts = [];
+  for (const session of candidates) {
+    const health = await probeTerminal(session);
+    if (!health.ok) {
+      attempts.push({ session_id: session.session_id, status: "disconnected", reason: health.reason });
+      continue;
+    }
+    const result = await dispatchTerminal(session, command, timeoutMs);
+    attempts.push({ session_id: session.session_id, status: result.status, reason: result.reason ?? null, job_id: result.job_id ?? result.active_job ?? null });
+    if (result.status !== "blocked" || !result.retryable) return { ...result, terminal: session, session_id: session.session_id, attempts };
+  }
+  return { status: "blocked", reason: `no responsive registered terminal; ${attempts.map((x) => `${x.session_id}: ${x.reason ?? x.status}`).join("; ")}`, attempts };
 }

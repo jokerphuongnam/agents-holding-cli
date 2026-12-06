@@ -22,7 +22,7 @@ import { client as jiraRaw } from "./jira.mjs";
 import * as JR from "./jira-rules.mjs";
 import * as ME from "./mirror-executor.mjs";
 import { projectConfig } from "./server-mcp.mjs";
-import { selectAvailableTerminal, dispatchTerminal } from "./terminal-runtime.mjs";
+import { dispatchAvailableTerminal } from "./terminal-runtime.mjs";
 import { atlassianToken } from "./attach.mjs";
 import { isAutomationEcho } from "./listener-events.mjs";
 import { readFileSync as readFileSync_AH } from "node:fs";
@@ -1306,7 +1306,6 @@ Jira: ${issue}` });
           const label = terminalLabel(checks);
           if (jira && label !== "terminal-") await jira.labels(issue, [label]).catch((e) => log(`Jira terminal label failed: ${e.message}`));
           try {
-            const terminal = selectAvailableTerminal({ company, repo: rp });
             const results = [];
             for (const c of checks) {
               // Registered terminals receive the original shell command. Do
@@ -1318,24 +1317,22 @@ Jira: ${issue}` });
               let result = null;
               for (let attempt = 1; attempt <= attempts; attempt++) {
                 if (c.runner !== "local") {
-                  if (!terminal) result = { name: c.name, command, runner: "registered_terminal", exit_code: null, failure_kind: "execution", ok: false, out: `no live registered terminal for company=${company} repo=${rp}; waiting for terminal reconnect` };
-                  else {
-                    const timeoutSeconds = Number(spec.timeout_seconds ?? spec.timeout ?? 0);
-                    const ev = await dispatchTerminal(terminal, command, timeoutSeconds > 0 ? timeoutSeconds * 1000 : 0);
-                    if (p.correlation_id) {
-                      const ck = X.ckptLoad(st, issue) ?? {}, previous = ck.dispatch ?? {};
-                      const dispatch = { ...previous, correlation_id: p.correlation_id, status: "running", terminal_session_id: terminal.session_id ?? null,
-                        terminal_job_id: ev.job_id ?? null, terminal_status: ev.status ?? "unknown", terminal_command: command, terminal_exit_code: ev.exit_code ?? null,
-                        terminal_completed_at: new Date().toISOString() };
-                      X.ckptSave(st, issue, { dispatch });
-                      await record("dispatch", JSON.stringify(dispatch));
-                    }
-                    log(`QC terminal ${issue}: command=${command} status=${ev.status ?? "unknown"}${ev.exit_code !== undefined ? ` exit_code=${ev.exit_code}` : ""}${ev.reason ? ` reason=${ev.reason}` : ""}`);
-                    const completed = ev.status === "completed";
-                    const out = completed ? `stdout:\n${ev.stdout ?? ev.transcript ?? ""}\nstderr:\n${ev.stderr ?? ""}`.slice(-6000) : ev.reason ?? "terminal did not complete";
-                    const invalid = L.qaOutputFailure(out);
-                    result = { name: c.name, command, runner: "registered_terminal", exit_code: ev.exit_code ?? null, failure_kind: !completed || invalid ? "execution" : ev.exit_code === 0 ? null : "check", ok: completed && ev.exit_code === 0 && !invalid, out: invalid ? `${invalid}\n${out}` : out };
+                  const timeoutSeconds = Number(spec.timeout_seconds ?? spec.timeout ?? 0);
+                  const ev = await dispatchAvailableTerminal({ company, repo: rp }, command, timeoutSeconds > 0 ? timeoutSeconds * 1000 : 0);
+                  const terminal = ev.terminal ?? {};
+                  if (p.correlation_id) {
+                    const ck = X.ckptLoad(st, issue) ?? {}, previous = ck.dispatch ?? {};
+                    const dispatch = { ...previous, correlation_id: p.correlation_id, status: ev.status === "completed" ? "completed" : "blocked", terminal_session_id: terminal.session_id ?? ev.session_id ?? null,
+                      terminal_job_id: ev.job_id ?? null, terminal_status: ev.status ?? "unknown", terminal_command: command, terminal_exit_code: ev.exit_code ?? null,
+                      terminal_completed_at: new Date().toISOString() };
+                    X.ckptSave(st, issue, { dispatch });
+                    await record("dispatch", JSON.stringify(dispatch));
                   }
+                  log(`QC terminal ${issue}: command=${command} status=${ev.status ?? "unknown"}${ev.exit_code !== undefined ? ` exit_code=${ev.exit_code}` : ""}${ev.reason ? ` reason=${ev.reason}` : ""}`);
+                  const completed = ev.status === "completed";
+                  const out = completed ? `stdout:\n${ev.stdout ?? ev.transcript ?? ""}\nstderr:\n${ev.stderr ?? ""}`.slice(-6000) : ev.reason ?? "terminal did not complete";
+                  const invalid = L.qaOutputFailure(out);
+                  result = { name: c.name, command, runner: "registered_terminal", exit_code: ev.exit_code ?? null, failure_kind: !completed || invalid ? "execution" : ev.exit_code === 0 ? null : "check", ok: completed && ev.exit_code === 0 && !invalid, out: invalid ? `${invalid}\n${out}` : out };
                 } else result = L.runChecks(rp, [c])[0];
                 if (result.ok || attempt === attempts) break;
                 const delay = Math.max(0, Math.min(300, Number(spec.retry?.backoff_seconds ?? 0) || 0));
