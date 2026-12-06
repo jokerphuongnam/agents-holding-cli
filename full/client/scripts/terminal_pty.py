@@ -118,7 +118,7 @@ def main():
         meta['socket'] = str(sock); meta['status'] = 'connected'; meta['heartbeat_at'] = time.time()
         state.write_text(json.dumps(meta)); os.chmod(state, 0o600)
         return s
-    srv = open_server()
+    srv = open_server(); bound_socket = sock.stat()
     clients = []; jobs = {}; active_job = None
     last_heartbeat = time.monotonic()
 
@@ -157,13 +157,22 @@ def main():
         while True:
             if time.monotonic() - last_heartbeat >= 20:
                 meta['heartbeat_at'] = time.time(); state.write_text(json.dumps(meta)); last_heartbeat = time.monotonic()
-            # The PTY process can outlive an interrupted shell/UI. Recreate the
-            # endpoint so Holding can reconnect without asking the developer to
-            # register the terminal again.
-            if not sock.exists():
+            # The PTY process can outlive an IPC socket unlink/replace. A stale
+            # socket pathname remains on disk but refuses connections, so check
+            # that it still names the socket inode this listener bound.
+            try:
+                current_socket = sock.stat()
+                socket_stale = (current_socket.st_dev, current_socket.st_ino) != (bound_socket.st_dev, bound_socket.st_ino)
+            except OSError:
+                socket_stale = True
+            if socket_stale:
                 try: srv.close()
                 except OSError: pass
-                try: srv = open_server(); print(json.dumps({'event': 'socket_reconnected', 'socket': str(sock)}), flush=True)
+                try: sock.unlink()
+                except OSError: pass
+                try:
+                    srv = open_server(); bound_socket = sock.stat()
+                    print(json.dumps({'event': 'socket_reconnected', 'socket': str(sock)}), flush=True)
                 except OSError: time.sleep(1); continue
             ready, _, _ = select.select([master, srv, sys.stdin], [], [], 1)
             if master in ready:
