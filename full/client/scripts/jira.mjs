@@ -6,14 +6,14 @@ import "./kc-guard.mjs"; // pin keychain calls to the real login keychain (never
 //   jira connect [--switch] | status | logout
 //   jira list [column] | show KEY | board | add "title" [desc] | move KEY <column> | comment KEY "text"
 //   --project KEY picks the board when this repo (or the registry) has several.
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { adfText, jiraToken, WORK_LABEL, isAgentText } from "./lean.mjs";
 import { load as loadReg } from "./registry.mjs";
 import { readFileSync as readFileSync_AH } from "node:fs";
-import { planOneStatusPerColumn, verifyOneStatusPerColumn } from "./jira-columns.mjs";
+import { planOneStatusPerColumn, verifyOneStatusPerColumn, privateColumnsPayload, boardColumnSignature, currentPrivateColumns, applyOneStatusPerColumn } from "./jira-columns.mjs";
 import { requestWithAccountPool } from "./jira-account-pool.mjs";
 const AH_CLIENT_VERSION = (() => { try { return readFileSync_AH(new URL("./VERSION", import.meta.url), "utf8").trim(); } catch { return "0"; } })();
 
@@ -43,14 +43,19 @@ export function client(A, fetchFn = fetch) {
     const site = String(cfg?.site ?? "").replace(/\/$/, "");
     return async (m, path, body) => {
       const t = typeof tokenFn === "function" ? tokenFn() : tokenFn; if (!t) throw new Error("no Jira token in the Keychain (holding jira connect)");
-      const r = await fetchFn(path.startsWith("@agile") ? `${site}/rest/agile/1.0${path.slice(6)}` : `${site}/rest/api/3${path}`, { method: m, headers: { Authorization: "Basic " + Buffer.from(`${cfg.email}:${t}`).toString("base64"), "Content-Type": "application/json", Accept: "application/json" }, body: body && JSON.stringify(body) });
+      const url = path.startsWith("@agile") ? `${site}/rest/agile/1.0${path.slice(6)}`
+        : path.startsWith("@greenhopper") ? `${site}/rest/greenhopper/1.0${path.slice(12)}`
+          : `${site}/rest/api/3${path}`;
+      const r = await fetchFn(url, { method: m, headers: { Authorization: "Basic " + Buffer.from(`${cfg.email}:${t}`).toString("base64"), "Content-Type": "application/json", Accept: "application/json" }, body: body && JSON.stringify(body) });
       if (!r.ok) { let d = ""; try { d = errorDetail(await r.json()); } catch {} throw new Error(`Jira ${m} ${path.split("?")[0]} -> ${r.status}${d ? `: ${d}` : ""}`); }
       return r.status === 204 ? null : r.json();
     };
   }
   return async (m, path, body) => {
     if (!A?.auth) throw new Error("no Jira token (holding jira connect)");
-    const url = path.startsWith("@agile") ? `${A.agile || (A.site.replace(/\/$/, "") + "/rest/agile/1.0")}${path.slice(6)}` : `${A.jira}${path}`;
+    const url = path.startsWith("@agile") ? `${A.agile || (A.site.replace(/\/$/, "") + "/rest/agile/1.0")}${path.slice(6)}`
+      : path.startsWith("@greenhopper") ? `${String(A.agile).replace(/\/rest\/agile\/1\.0\/?$/, "")}/rest/greenhopper/1.0${path.slice(12)}`
+        : `${A.jira}${path}`;
     const init = { method: m, headers: { Authorization: A.auth(), "Content-Type": "application/json", Accept: "application/json" }, body: body && JSON.stringify(body) };
     let r = await fetchFn(url, init);
     if ((r.status === 401 || r.status === 403) && typeof A.refreshAuth === "function") {
@@ -176,11 +181,12 @@ export async function main(argv, { home = homedir(), cwd = process.cwd(), fetchF
   switch (cmd) {
     case "columns": {
       const action = a.shift(); const boardId = a.shift();
-      if (!["plan", "verify"].includes(action) || !/^\d+$/.test(String(boardId ?? ""))) throw new Error("usage: holding jira columns plan|verify <board-id> --project KEY [--one-per-status]");
-      if (!a.includes("--one-per-status")) throw new Error("select an explicit layout: --one-per-status");
+      if (!["plan", "verify", "apply", "restore"].includes(action) || !/^\d+$/.test(String(boardId ?? ""))) throw new Error("usage: holding jira columns plan|verify|apply|restore <board-id> --project KEY");
+      if (["plan", "verify", "apply"].includes(action) && !a.includes("--one-per-status")) throw new Error("select an explicit layout: --one-per-status");
+      if (["apply", "restore"].includes(action) && !a.includes("--confirm")) throw new Error(`Jira board columns replace the full mapping and regenerate internal column IDs. Review the plan/backup, then rerun with --confirm to ${action}.`);
       const projectKey = project ?? (() => { const j = a.indexOf("--project"); return j >= 0 ? a[j + 1] : null; })();
       if (!projectKey) throw new Error("pass --project KEY so statuses are scoped explicitly");
-      const accountPoolRequest = async (method, path) => {
+      const accountPoolRequest = async (method, path, body) => {
         const O = await import("./oauth.mjs");
         const { atlassianToken } = await import("./attach.mjs");
         const accounts = O.accounts("atlassian");
@@ -196,6 +202,7 @@ export async function main(argv, { home = homedir(), cwd = process.cwd(), fetchF
           site: b().site,
           method,
           path,
+          body,
           fallbackRequest: req,
           requestForAccount: async (account, item) => {
             if (item.legacy) return client(legacyConfig, fetchFn, legacyToken);
@@ -210,10 +217,47 @@ export async function main(argv, { home = homedir(), cwd = process.cwd(), fetchF
       ]);
       const statuses = (statusRows ?? []).flatMap((type) => type.statuses ?? []);
       const unique = [...new Map(statuses.map((s) => [String(s.id), s])).values()];
-      const result = action === "plan" ? planOneStatusPerColumn(config, unique) : verifyOneStatusPerColumn(config, unique);
-      if (action === "plan") result.apply = { supported: false, reason: "Jira public REST API has no write endpoint for board column mappings. Use the Jira board Configure columns UI, then run this command with verify." };
+      if (action === "restore") {
+        const backupIndex = a.indexOf("--backup"); const backupPath = backupIndex >= 0 ? a[backupIndex + 1] : null;
+        if (!backupPath || !existsSync(backupPath)) throw new Error("usage: holding jira columns restore <board-id> --backup FILE --project KEY --confirm");
+        const backup = JSON.parse(readFileSync(backupPath, "utf8"));
+        if (String(backup.board_id) !== String(boardId) || String(backup.project_key).toUpperCase() !== String(projectKey).toUpperCase()) throw new Error("backup board/project does not match the requested target");
+        await accountPoolRequest("PUT", "@greenhopper/rapidviewconfig/columns", backup.payload);
+        const restored = await accountPoolRequest("GET", `@agile/board/${boardId}/configuration`);
+        const ok = boardColumnSignature(restored) === backup.column_signature;
+        const result = { restored: ok, board_id: Number(boardId), board_name: restored.name, backup_path: backupPath };
+        out(JSON.stringify(result, null, 2));
+        if (!ok) process.exitCode = 1;
+        return result;
+      }
+      const plan = planOneStatusPerColumn(config, unique);
+      if (action === "plan") {
+        plan.apply = { supported: true, method: "PUT /rest/greenhopper/1.0/rapidviewconfig/columns", requires_confirmation: true, compatibility: "Undocumented Jira GreenHopper endpoint; it replaces all columns and regenerates column IDs. The CLI saves a local backup and verifies the result." };
+        out(JSON.stringify(plan, null, 2));
+        return plan;
+      }
+      if (action === "verify") {
+        const result = verifyOneStatusPerColumn(config, unique);
+        out(JSON.stringify(result, null, 2));
+        if (!result.ok) process.exitCode = 1;
+        return result;
+      }
+
+      if (!["scrum", "kanban"].includes(String(config.type ?? "").toLowerCase())) throw new Error(`automatic apply supports Scrum/Kanban boards; board ${boardId} reports type ${config.type ?? "unknown"}; no change was made`);
+      const backupPayload = privateColumnsPayload(config, boardId, currentPrivateColumns(config));
+      const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+      const backupDir = join(home, ".config/agents-holding/jira/board-column-backups");
+      mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+      const backupPath = join(backupDir, `${projectKey.toLowerCase()}-${boardId}-${timestamp}.json`);
+      const backup = { board_id: Number(boardId), project_key: String(projectKey).toUpperCase(), board_name: config.name, site: b().site, created_at: new Date().toISOString(), column_signature: boardColumnSignature(config), payload: backupPayload };
+      writeFileSync(backupPath, `${JSON.stringify(backup, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+      const result = await applyOneStatusPerColumn({
+        config, statuses: unique, boardId, backupPath,
+        writeConfig: (payload) => accountPoolRequest("PUT", "@greenhopper/rapidviewconfig/columns", payload),
+        readConfig: () => accountPoolRequest("GET", `@agile/board/${boardId}/configuration`),
+      });
+      result.compatibility = "Applied through Jira's undocumented GreenHopper endpoint.";
       out(JSON.stringify(result, null, 2));
-      if (action === "verify" && !result.ok) process.exitCode = 1;
       return result;
     }
     case "list": return out(await tasks(req, b().project_key, a.join(" ")));
