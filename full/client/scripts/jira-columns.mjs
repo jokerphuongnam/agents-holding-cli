@@ -1,0 +1,41 @@
+// Read-only Jira board column planner/verifier. Jira exposes board configuration
+// reads but no public write endpoint for column mappings.
+export function normalizeBoardColumns(config, statuses) {
+  const columns = config?.columnConfig?.columns ?? [];
+  const byId = new Map((statuses ?? []).map((s) => [String(s.id), s]));
+  const mapped = new Map();
+  for (const c of columns) for (const s of c.statuses ?? []) {
+    const id = String(s.id); const xs = mapped.get(id) ?? []; xs.push(c.name); mapped.set(id, xs);
+  }
+  return { columns: columns.map((c, index) => ({ index: index + 1, name: c.name, status_ids: (c.statuses ?? []).map((s) => String(s.id)), statuses: (c.statuses ?? []).map((s) => ({ id: String(s.id), name: byId.get(String(s.id))?.name ?? s.name ?? `Unknown status ${s.id}`, category: byId.get(String(s.id))?.statusCategory?.key ?? null })) })), mapped };
+}
+
+export function planOneStatusPerColumn(config, statuses) {
+  const current = normalizeBoardColumns(config, statuses);
+  const active = [...new Map((statuses ?? []).map((s) => [String(s.id), s])).values()]
+    .sort((a, b) => String(a.name).localeCompare(String(b.name), undefined, { sensitivity: "base" }));
+  const desired = active.map((s) => ({ name: s.name, status_ids: [String(s.id)], category: s.statusCategory?.key ?? null }));
+  const desiredIds = new Set(active.map((s) => String(s.id)));
+  const currentIds = new Set(current.mapped.keys());
+  const moved = active.filter((s) => (current.mapped.get(String(s.id)) ?? []).length !== 1 || (current.mapped.get(String(s.id)) ?? [])[0] !== s.name)
+    .map((s) => ({ status_id: String(s.id), status: s.name, from_columns: current.mapped.get(String(s.id)) ?? [], to_column: s.name }));
+  const hidden = active.filter((s) => !currentIds.has(String(s.id))).map((s) => ({ id: String(s.id), name: s.name, category: s.statusCategory?.key ?? null }));
+  const stale = [...currentIds].filter((id) => !desiredIds.has(id)).map((id) => ({ id, columns: current.mapped.get(id) }));
+  const category_counts = { new: 0, indeterminate: 0, done: 0, unknown: 0 };
+  for (const s of active) { const c = String(s.statusCategory?.key ?? "unknown").toLowerCase(); category_counts[c] = (category_counts[c] ?? 0) + 1; }
+  return { board_id: config?.id ?? null, board_name: config?.name ?? null, board_type: config?.type ?? null,
+    desired, current: current.columns, changes: { columns_to_create: desired.filter((d) => !current.columns.some((c) => c.name === d.name)), statuses_to_move: moved,
+      statuses_hidden_now: hidden, obsolete_mapped_status_ids: stale, order_change_required: current.columns.map((c) => c.name).join("\0") !== desired.map((d) => d.name).join("\0") },
+    category_counts, category_note: "Jira status categories are fixed to new, indeterminate, and done; categories/colors are independent of board columns." };
+}
+
+export function verifyOneStatusPerColumn(config, statuses) {
+  const plan = planOneStatusPerColumn(config, statuses);
+  const violations = [];
+  for (const s of statuses ?? []) {
+    const cols = plan.current.flatMap((c) => c.status_ids.includes(String(s.id)) ? [c.name] : []);
+    if (cols.length !== 1 || cols[0] !== s.name) violations.push({ id: String(s.id), status: s.name, mapped_columns: cols });
+  }
+  return { ok: violations.length === 0 && !plan.changes.order_change_required, board_id: plan.board_id, board_name: plan.board_name, violations,
+    actual_order: plan.current.map((c) => c.name), desired_order: plan.desired.map((c) => c.name), category_counts: plan.category_counts, category_note: plan.category_note };
+}

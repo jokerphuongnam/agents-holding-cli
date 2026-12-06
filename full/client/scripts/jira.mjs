@@ -13,6 +13,7 @@ import { pathToFileURL } from "node:url";
 import { adfText, jiraToken, WORK_LABEL, isAgentText } from "./lean.mjs";
 import { load as loadReg } from "./registry.mjs";
 import { readFileSync as readFileSync_AH } from "node:fs";
+import { planOneStatusPerColumn, verifyOneStatusPerColumn } from "./jira-columns.mjs";
 const AH_CLIENT_VERSION = (() => { try { return readFileSync_AH(new URL("./VERSION", import.meta.url), "utf8").trim(); } catch { return "0"; } })();
 
 const clip = (s, n) => { s = String(s ?? "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
@@ -171,6 +172,24 @@ export async function main(argv, { home = homedir(), cwd = process.cwd(), fetchF
     req = client(A, fetchFn);
   }
   switch (cmd) {
+    case "columns": {
+      const action = a.shift(); const boardId = a.shift();
+      if (!["plan", "verify"].includes(action) || !/^\d+$/.test(String(boardId ?? ""))) throw new Error("usage: holding jira columns plan|verify <board-id> --project KEY [--one-per-status]");
+      if (!a.includes("--one-per-status")) throw new Error("select an explicit layout: --one-per-status");
+      const projectKey = project ?? (() => { const j = a.indexOf("--project"); return j >= 0 ? a[j + 1] : null; })();
+      if (!projectKey) throw new Error("pass --project KEY so statuses are scoped explicitly");
+      const [config, statusRows] = await Promise.all([
+        req("GET", `@agile/board/${boardId}/configuration`),
+        req("GET", `/project/${encodeURIComponent(projectKey)}/statuses`),
+      ]);
+      const statuses = (statusRows ?? []).flatMap((type) => type.statuses ?? []);
+      const unique = [...new Map(statuses.map((s) => [String(s.id), s])).values()];
+      const result = action === "plan" ? planOneStatusPerColumn(config, unique) : verifyOneStatusPerColumn(config, unique);
+      if (action === "plan") result.apply = { supported: false, reason: "Jira public REST API has no write endpoint for board column mappings. Use the Jira board Configure columns UI, then run this command with verify." };
+      out(JSON.stringify(result, null, 2));
+      if (action === "verify" && !result.ok) process.exitCode = 1;
+      return result;
+    }
     case "list": return out(await tasks(req, b().project_key, a.join(" ")));
     case "board": { const { listenerWarning } = await import("./lean.mjs"); const w = listenerWarning(); if (w) console.log(w + "\n"); return out(await board(req, b().project_key)); }
     case "show": { const k = keyOf(a[0]); if (!k) throw new Error("usage: holding jira show KEY"); let st = {}, bd = {};
