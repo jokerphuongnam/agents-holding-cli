@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
-import { planOneStatusPerColumn, verifyOneStatusPerColumn, privateColumnsPayload, boardColumnSignature, currentPrivateColumns, applyOneStatusPerColumn } from './jira-columns.mjs';
-import { client } from './jira.mjs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { planOneStatusPerColumn, verifyOneStatusPerColumn, planBoardLayout, verifyBoardLayout, privateColumnsPayload, boardColumnSignature, currentPrivateColumns, applyOneStatusPerColumn, applyBoardLayout } from './jira-columns.mjs';
+import { client, main } from './jira.mjs';
 import { requestWithAccountPool } from './jira-account-pool.mjs';
 const statuses = [
   { id: '1', name: 'To Do', statusCategory: { key: 'new' } },
@@ -40,6 +43,49 @@ assert.equal(plan.changes.statuses_to_move.length, 2);
 assert.equal(plan.changes.order_change_required, true);
 assert.deepEqual(plan.category_counts, { new: 1, indeterminate: 1, done: 2, unknown: 0 });
 assert.equal(verifyOneStatusPerColumn(config, statuses).ok, false);
+const customLayout = {
+  columns: [
+    { name: 'Queue', statuses: [{ id: '1', expected_category: 'new' }] },
+    { name: 'Active', statuses: [{ id: '2', expected_category: 'done' }] },
+    { name: 'Complete', status_ids: ['4'] },
+  ],
+  hidden_status_ids: ['3'],
+};
+const customPlan = planBoardLayout(config, statuses, customLayout);
+assert.deepEqual(customPlan.desired.map((c) => [c.name, c.status_ids]), [['Queue', ['1']], ['Active', ['2']], ['Complete', ['4']]]);
+assert.deepEqual(customPlan.changes.statuses_to_hide.map((s) => [s.name, s.explicit]), [['Closed', true]]);
+assert.equal(customPlan.changes.columns_to_create.length, 3);
+assert.equal(customPlan.changes.columns_to_remove.length, 2);
+assert.deepEqual(customPlan.changes.columns_to_rename, []);
+assert.deepEqual(customPlan.changes.columns_to_reorder, { from: ['To Do', 'Done'], to: ['Queue', 'Active', 'Complete'] });
+assert.equal(customPlan.changes.statuses_to_move.length, 4);
+
+assert.equal(customPlan.layout_valid, true);
+const byNameLayout = planBoardLayout(config, statuses, { columns: [{ name: 'Queue', statuses: ['To Do'] }], hidden_status_ids: ['Working', 'Closed', 'Done'] });
+assert.equal(byNameLayout.layout_valid, true, 'unique status names are accepted in declarative layouts');
+assert.deepEqual(byNameLayout.desired[0].status_ids, ['1']);
+
+assert.deepEqual(customPlan.changes.category_mismatches.map((x) => [x.status, x.expected, x.actual]), [['Working', 'done', 'indeterminate']]);
+const customGood = { ...config, columnConfig: { columns: [
+  { name: 'Queue', statuses: [{ id: '1' }] }, { name: 'Active', statuses: [{ id: '2' }] }, { name: 'Complete', statuses: [{ id: '4' }] },
+] } };
+assert.equal(verifyBoardLayout(customGood, statuses, customLayout).columns_ok, true);
+const renamePlan = planBoardLayout({ ...config, columnConfig: { columns: [{ name: 'Old Queue', statuses: [{ id: '1' }] }] } }, statuses, {
+  columns: [{ name: 'Queue', status_ids: ['1'] }], hidden_status_ids: ['2', '3', '4'],
+});
+assert.deepEqual(renamePlan.changes.columns_to_rename, [{ from: 'Old Queue', to: 'Queue', status_ids: ['1'] }]);
+assert.equal(renamePlan.changes.columns_to_create.length, 0);
+assert.equal(renamePlan.changes.columns_to_remove.length, 0);
+
+assert.equal(verifyBoardLayout(customGood, statuses, customLayout).category_mismatches.length, 1);
+let unsafeWrites = 0;
+await assert.rejects(applyBoardLayout({ config, statuses, boardId: 5, layout: customLayout.columns, backupPath: '/tmp/board-backup.json', writeConfig: async () => { unsafeWrites++; }, readConfig: async () => config }), /statuses unassigned/);
+assert.equal(unsafeWrites, 0, 'apply refuses implicit hiding before making any write');
+let rejectedWrites = 0;
+await assert.rejects(applyBoardLayout({ config, statuses, boardId: 5, layout: customLayout, backupPath: '/tmp/board-backup.json', writeConfig: async () => { rejectedWrites++; throw new Error('Jira -> 500: rejected payload'); }, readConfig: async () => config }), /board mapping remained unchanged/);
+assert.equal(rejectedWrites, 1, 'a rejected write is read back before attempting an unnecessary rollback');
+
+
 const good = { ...config, columnConfig: { columns: plan.desired.map((s) => ({ name: s.name, statuses: [{ id: s.status_ids[0] }] })) } };
 assert.equal(verifyOneStatusPerColumn(good, statuses).ok, true);
 const privatePayload = privateColumnsPayload({ estimation: { type: 'field', field: { fieldId: 'customfield_1' } } }, 5, plan.desired);
@@ -113,4 +159,31 @@ await oauthClient('PUT', '@greenhopper/rapidviewconfig/columns', privatePayload)
 assert.equal(privateRequest.url, 'https://api.atlassian.com/ex/jira/cloud/rest/greenhopper/1.0/rapidviewconfig/columns');
 assert.equal(privateRequest.method, 'PUT');
 assert.equal(privateRequest.body.rapidViewId, 5);
+const tempHome = mkdtempSync(join(tmpdir(), 'holding-jira-columns-'));
+try {
+  mkdirSync(join(tempHome, '.config/agents-holding'), { recursive: true });
+  writeFileSync(join(tempHome, '.config/agents-holding/jira.json'), JSON.stringify({ site: 'https://example.atlassian.net', email: 'test@example.com' }));
+  const layoutPath = join(tempHome, 'layout.json'); writeFileSync(layoutPath, JSON.stringify(customLayout));
+  let liveConfig = config; let writes = 0; const cliCalls = [];
+  const cliFetch = async (url, init = {}) => {
+    cliCalls.push([url, init.method ?? 'GET']);
+    if (url.includes('/rest/agile/1.0/board/5/configuration')) return { ok: true, status: 200, json: async () => liveConfig };
+    if (url.includes('/rest/api/3/project/TEST/statuses')) return { ok: true, status: 200, json: async () => [{ statuses }] };
+    if (url.includes('/rest/greenhopper/1.0/rapidviewconfig/columns') && init.method === 'PUT') {
+      writes++; const payload = JSON.parse(init.body);
+      liveConfig = { ...config, columnConfig: { columns: payload.mappedColumns.map((c) => ({ name: c.name, statuses: c.mappedStatuses })) } };
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    throw new Error(`unexpected Jira request ${init.method ?? 'GET'} ${url}`);
+  };
+  const capture = [];
+  await main(['columns', 'plan', '5', '--project', 'TEST', '--layout', layoutPath], { home: tempHome, token: 'test-token', fetchFn: cliFetch, out: (x) => capture.push(x) });
+  assert.equal(JSON.parse(capture.at(-1)).layout_valid, true);
+  await assert.rejects(main(['columns', 'apply', '5', '--project', 'TEST', '--layout', layoutPath], { home: tempHome, token: 'test-token', fetchFn: cliFetch, out: () => {} }), /rerun with --confirm/);
+  assert.equal(writes, 0);
+  const cliApplied = await main(['columns', 'apply', '5', '--project', 'TEST', '--layout', layoutPath, '--confirm'], { home: tempHome, token: 'test-token', fetchFn: cliFetch, out: (x) => capture.push(x) });
+  assert.equal(cliApplied.applied, true); assert.equal(writes, 1);
+  assert.equal(verifyBoardLayout(liveConfig, statuses, customLayout).columns_ok, true);
+  assert.equal(cliCalls.some(([url, method]) => method === 'PUT' && url.includes('/rest/greenhopper/1.0/rapidviewconfig/columns')), true);
+} finally { rmSync(tempHome, { recursive: true, force: true }); }
 console.log('jira_columns_test: preview, categories, mapping, and readback verification pass');
