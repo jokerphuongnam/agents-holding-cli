@@ -1,12 +1,12 @@
 // Fixed per-staff launch command (holding staff set <staff> "claude -p --model sonnet --effort low").
 // The runner executes exactly that command in the company repo. The prompt is injected where {prompt} / {prompt_file} appear,
 // otherwise it is written to stdin. Optional placeholders: {system} {system_file} {cwd}. Output/usage parsing is picked by the
-// first word: claude | codex | grok | ollama | anything else = plain text.
+// first word: claude | codex | grok | gemini | antigravity (agy) | ollama | anything else = plain text.
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { parseClaude, parseCodex } from "../agents.mjs";
+import { parseAntigravity, parseClaude, parseCodex, parseGemini } from "../agents.mjs";
 import { parseResult } from "../lean.mjs";
 import * as POL from "../policy.mjs";
 
@@ -22,7 +22,11 @@ export function words(s) {
   if (q) throw new Error("unclosed quote in command");
   if (cur || has) out.push(cur); return out;
 }
-export const kindOf = (cmd) => { const w = basename(words(cmd)[0] ?? ""); return ["claude", "codex", "grok", "ollama"].includes(w) ? w : "text"; };
+export const kindOf = (cmd) => {
+  const w = basename(words(cmd)[0] ?? "");
+  if (w === "agy" || w === "antigravity") return "antigravity";
+  return ["claude", "codex", "grok", "gemini", "ollama"].includes(w) ? w : "text";
+};
 export const shortCmd = (cmd, n = 40) => (cmd.length > n ? cmd.slice(0, n - 1) + "…" : cmd);
 
 export const PLACEHOLDERS = ["prompt", "prompt_file", "role", "model", "effort", "cwd", "context", "context_file", "max_turns"];
@@ -56,6 +60,7 @@ export function render(cmd, { prompt = "", context = "", role = "staff", cwd = p
     if (kind === "claude") out.splice(0, 0, "--append-system-prompt-file", (ctxFile ??= file("context.md", ctx)));
     else if (kind === "codex") { const i = out.indexOf("exec"); out.splice(i >= 0 ? i + 1 : 0, 0, "-c", `developer_instructions=${JSON.stringify(ctx)}`); }
     else if (kind === "grok") out.splice(0, 0, "--rules", ctx);
+    else if (kind === "gemini") { const f = (ctxFile ??= file("context.md", ctx)); env.GEMINI_SYSTEM_MD = f; env.AH_CONTEXT_FILE = f; }
     else env.AH_CONTEXT_FILE = (ctxFile ??= file("context.md", ctx));
   }
   // A per-staff agent object may carry model/effort beside a fixed command. Apply
@@ -66,7 +71,7 @@ export function render(cmd, { prompt = "", context = "", role = "staff", cwd = p
     out.splice(i >= 0 ? i + 1 : 0, 0, ...args);
   };
   const hasModel = out.some((a) => ["--model", "-m"].includes(a) || a.startsWith("--model=") || a.startsWith("-m="));
-  if (b.model && !/\{model\}/.test(cmd) && !hasModel && ["codex", "claude", "grok"].includes(kind)) {
+  if (b.model && !/\{model\}/.test(cmd) && !hasModel && ["codex", "claude", "grok", "gemini", "antigravity"].includes(kind)) {
     insertForCli(kind === "codex" ? ["-m", String(b.model)] : ["--model", String(b.model)]);
   }
   const hasEffort = kind === "codex"
@@ -78,13 +83,15 @@ export function render(cmd, { prompt = "", context = "", role = "staff", cwd = p
       : [kind === "grok" ? "--reasoning-effort" : "--effort", String(b.effort)]);
   }
   if (used && out.some((a) => a.length > 200000)) throw new Error("prompt too long for {prompt}: use {prompt_file} or stdin (no placeholder)");
-  return { bin: w[0], args: out, stdin: used ? null : prompt, kind, env, contextVia: !ctx ? "none" : ctxUsed ? "placeholder" : { claude: "--append-system-prompt-file", codex: "-c developer_instructions", grok: "--rules" }[kind] ?? "env AH_CONTEXT_FILE", cwd: b.cwd || cwd };
+  return { bin: w[0], args: out, stdin: used ? null : prompt, kind, env, contextVia: !ctx ? "none" : ctxUsed ? "placeholder" : { claude: "--append-system-prompt-file", codex: "-c developer_instructions", grok: "--rules", gemini: "env GEMINI_SYSTEM_MD" }[kind] ?? "env AH_CONTEXT_FILE", cwd: b.cwd || cwd };
 }
 
 export function parseOut(kind, stdout, model = null) {
   if (kind === "claude" && /^\s*[\[{]/.test(stdout)) return parseClaude(stdout, model);
   if (kind === "codex" && /"type"\s*:/.test(stdout)) return parseCodex(stdout, model);
   if (kind === "grok" && /^\s*\{/.test(stdout)) return { result: parseResult(stdout) };
+  if (kind === "gemini" && /^\s*\{/.test(stdout)) return parseGemini(stdout, model);
+  if (kind === "antigravity" && /^\s*\{/.test(stdout)) return parseAntigravity(stdout, model);
   const t = stdout.trim(), m = t.match(/\{[\s\S]*\}\s*$/); let j = null; try { j = m && JSON.parse(m[0]); } catch {}
   return { result: j && typeof j === "object" ? j : { summary: t }, text: t };
 }
@@ -159,6 +166,10 @@ export const BUILTIN_TEMPLATES = {
     code: `claude -p --max-turns {max_turns} ... --tools Bash,Read,Edit,Write,Grep,Glob ...   (--max-turns is accepted but hidden from --help)`, parse: "JSON result .structured_output/.result; usage .usage (input/output/cache) + total_cost_usd", cwd: "company repo" },
   codex: { text: `codex exec --json --skip-git-repo-check --ephemeral -s read-only --output-schema <schema file> -m {model} -c model_reasoning_effort="{effort}" -c developer_instructions="<stage system + {context}>" "{prompt}"`,
     code: `codex exec --json ... -s workspace-write ...   (CODEX_HOME = lean home: auth only, no MCP)`, parse: "JSONL: last item.completed agent_message; usage from turn.completed", cwd: "company repo" },
+  gemini: { text: `gemini -p "{prompt}" --output-format json --model {model}   (GEMINI_SYSTEM_MD = stage system + {context})`,
+    code: `gemini -p "{prompt}" --output-format json --model {model} --approval-mode yolo   (GEMINI_SYSTEM_MD = stage system + {context})`, parse: "JSON .response/.structuredOutput; usage from .stats/.usageMetadata", cwd: "company repo" },
+  antigravity: { text: `agy -p "{prompt}" --output-format json --model {model}   (AH_CONTEXT_FILE + system instructions)`,
+    code: `agy -p "{prompt}" --output-format json --model {model} --dangerously-skip-permissions`, parse: "JSON/NDJSON .response/.result/.structuredOutput; usage from .usage/.stats", cwd: "company repo" },
   "openai-compatible": { text: `POST {baseURL}/chat/completions {model, messages:[system: <stage system>+{context}, user: {prompt}]}`, code: "same + repo-confined tools read_file/list_dir/write_file/run_tests, up to maxTurns", parse: "choices[0].message.content (JSON); usage.prompt_tokens/completion_tokens", cwd: "company repo",
     example: `agents.json providers.ollama = {"type":"openai-compatible","baseURL":"http://localhost:11434/v1","model":"qwen2.5-coder"}` },
   ollama: { text: `ollama run {model}   (prompt on stdin, context via env AH_CONTEXT_FILE; or use the openai-compatible provider above for a system message)`, parse: "plain text", cwd: "company repo" },

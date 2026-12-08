@@ -5,7 +5,7 @@
 # echoed, never in a file)  3) adds agents-holding to Grok (~/.grok/config.toml), Claude Code and Codex if installed,
 # reading the key/device from env vars  4) adds the Keychain loader to ~/.zshrc (idempotent)  5) health check.
 # --print-url: print the server URL and exit.
-# Env: AH_MCP_URL, AH_AGENTS=grok,claude,codex (default: installed ones), AH_NO_DOCTOR=1, AH_OWNER=1 (owner Mac: also owner commands).
+# Env: AH_MCP_URL, AH_AGENTS=grok,claude,codex,gemini,antigravity (default: installed ones), AH_NO_DOCTOR=1, AH_OWNER=1 (owner Mac: also owner commands).
 # Menus are arrow-key selectors on /dev/tty (numbers still work); AH_NONINTERACTIVE=1 or CI=1 or no tty: plain numeric prompt / AH_KEY_CHOICE.
 set -euo pipefail
 # >>> ah_kc_guard (canonical: full/lib/kc-guard.sh): macOS `security` resolves the default keychain from $HOME; under a
@@ -132,8 +132,15 @@ case "$code" in
 esac
 
 # 4. agents
-has() { command -v "$1" >/dev/null || { [ "$1" = grok ] && [ -x "$HOME/.grok/bin/grok" ]; }; }
-AGENTS="${AH_AGENTS:-}"; if [ -z "$AGENTS" ]; then for a in grok claude codex; do has $a && AGENTS="$AGENTS,$a"; done; AGENTS="${AGENTS#,}"; fi
+has() {
+  case "$1" in
+    grok) command -v grok >/dev/null || [ -x "$HOME/.grok/bin/grok" ] ;;
+    antigravity|agy) command -v agy >/dev/null || [ -d "$HOME/.gemini/config" ] || [ -d "$HOME/.gemini/antigravity" ] || [ -d "$HOME/.gemini/antigravity-cli" ] || [ -d "/Applications/Antigravity.app" ] || [ -d "$HOME/Applications/Antigravity.app" ] ;;
+    gemini) command -v gemini >/dev/null || [ -f "$HOME/.gemini/settings.json" ] ;;
+    *) command -v "$1" >/dev/null ;;
+  esac
+}
+AGENTS="${AH_AGENTS:-}"; if [ -z "$AGENTS" ]; then for a in grok claude codex gemini antigravity; do has $a && AGENTS="$AGENTS,$a"; done; AGENTS="${AGENTS#,}"; fi
 [ -n "$AGENTS" ] || { AGENTS=grok; warn "No agent CLI found; configuring Grok anyway (~/.grok/config.toml)"; }
 HDR='headers = { "Authorization" = "Bearer ${AGENTS_HOLDING_KEY}", "X-AH-Device" = "${AGENTS_HOLDING_DEVICE}", "X-AH-Device-Name" = "${AGENTS_HOLDING_DEVICE_NAME}" }'
 IFS=, read -ra LIST <<<"$AGENTS"
@@ -157,7 +164,20 @@ for a in "${LIST[@]}"; do case "$a" in
     TMP="$CC.ah-tmp"; awk 'BEGIN{s=0} /^\[/{if(s) s=0} !s {if($0=="[mcp_servers.agents-holding]"){s=1;next} print}' "$CC" > "$TMP"
     printf '\n[mcp_servers.agents-holding]\nurl = "%s"\nhttp_headers_helper = "bash %s"\n' "$MCP_URL" "$HELPER" >> "$TMP"
     mv "$TMP" "$CC"; say "Codex: configured remote MCP with Keychain header helper in $CC" ;;
-  *) warn "unknown agent '$a' (grok|claude|codex)";; esac; done
+  gemini|antigravity|agy)
+    BRIDGE_DIR="$HOME/.agents-holding/scripts"; mkdir -p "$BRIDGE_DIR"
+    if [ ! -f "$BRIDGE_DIR/mcp-stdio-bridge.mjs" ] || [ ! -f "$BRIDGE_DIR/terminal-mcp.mjs" ] || [ ! -f "$BRIDGE_DIR/sync-agent-clients.mjs" ]; then
+      for f in kc-guard.mjs mcp-stdio-bridge.mjs terminal-mcp.mjs sync-agent-clients.mjs; do
+        if [ -n "${AH_SRC:-}" ] && [ -f "$AH_SRC/full/client/scripts/$f" ]; then cp "$AH_SRC/full/client/scripts/$f" "$BRIDGE_DIR/$f"
+        else curl -fsSL "https://raw.githubusercontent.com/jokerphuongnam/agents-holding-cli/${AH_BRANCH:-main}/full/client/scripts/$f" -o "$BRIDGE_DIR/$f" || { warn "could not download $f"; continue 2; }; fi
+      done
+      chmod a+x "$BRIDGE_DIR/mcp-stdio-bridge.mjs" "$BRIDGE_DIR/terminal-mcp.mjs" "$BRIDGE_DIR/sync-agent-clients.mjs"
+    fi
+    if command -v node >/dev/null; then
+      flag="--$a"; [ "$a" = agy ] && flag="--antigravity"
+      node "$BRIDGE_DIR/sync-agent-clients.mjs" "$flag" && say "$a: configured Keychain-backed MCP bridge + CEO skill"
+    else warn "node not found; install Node.js 22+ and run 'holding update' to finish $a MCP setup"; fi ;;
+  *) warn "unknown agent '$a' (grok|claude|codex|gemini|antigravity)";; esac; done
 
 # 5. shell profile: load key + device from the Keychain in every new shell (idempotent)
 PROFILE="$HOME/.zshrc"; [ "${SHELL##*/}" = bash ] && PROFILE="$HOME/.bashrc"; touch "$PROFILE"

@@ -1,0 +1,201 @@
+#!/usr/bin/env node
+// Idempotent MCP + CEO skill setup for Antigravity (IDE / App / agy CLI) and Gemini CLI.
+// Called automatically by `holding update`, `holding setup sync`, `bootstrap-local.sh`,
+// `connect.sh`, and `install.sh`. Never writes license keys or device IDs to any file:
+// both clients connect via `mcp-stdio-bridge.mjs`, which reads credentials from Keychain/env at runtime.
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+export const SKILL_MARKER = "<!-- synced by agents-holding (sync-agent-clients); edits are overwritten -->";
+
+export const UNIVERSAL_CEO_SKILL = `---
+name: agents-holding-ceo
+description: Use agents-holding as CEO in this current chat (Antigravity, Gemini CLI, or Codex). Load holding or company context, coordinate configured specialist agents, and follow company Jira workflows. Use for /ceo requests, company setup, staff delegation, or workflow tasks.
+---
+
+# agents-holding CEO
+
+You are the CEO in this current chat session. Load live company context through the \`agents-holding\` MCP tools and make decisions here. Never tell the user to run a bare \`ceo\` shell command.
+
+## Resolve scope and load context
+
+1. Inspect the current working directory and its parents for the nearest \`.agents/company.json\`. If none exists, default to the holding CEO (never inherit an active company from another directory). Call \`holding_ceo\`, adopt its persona, and start with \`[holding]\`. An empty company list is a valid holding session, not an error.
+2. If the current repo has \`.agents/company.json\`, read its company slug and call \`ceo(company, request)\`, adopt its brief, and start with \`[ceo @ <slug>]\`. Use \`companies\` to resolve an ambiguous slug/name. An explicit \`--company\` or \`@slug\` can override the directory binding.
+3. Load company details lazily with \`ceo_context\`; pass its \`context_keys\` as \`have\` to avoid reloading context.
+4. At the start of a holding session, inspect the current repo briefly and follow the holding CEO tool's \`sync_project\` instruction for project summary and custom skill hashes.
+
+## Layout and specialist dispatch
+
+- The server owns company rosters, role hierarchy, routing, staffing checks, skills, and policy. Read the live roster with \`holding staff list\` or call \`staff_brief\`; do not invent roles.
+- Before delegation call \`staffing_check(company, request)\`. If \`needs_hire\`, stop and relay its instructions. If \`needs_decision\`, ask the user. Delegate only after \`ok\`.
+- Use the CEO result's \`suggested_owner\` or \`route\` to select the specialist. To run the specialist through its saved provider binding, run \`holding staff run <role> "<task>" --company <slug>\` (local CLI chooses the configured Claude, Codex, Grok, Gemini, Antigravity, or custom CLI and model for that role). Bring its result back here and continue as CEO.
+- Inspect bindings with \`holding staff list\` and \`holding provider list\`; configure them with \`holding staff set <role> <provider> [model] [effort]\`. The CEO is always this chat and has no provider binding.
+- If the local runner is unavailable, continue with MCP context in this chat and be explicit that no external staff CLI was launched.
+
+## Jira workflow
+
+- Follow the live server workflow and its gates. Use \`task_brief\`, \`start_task\`, \`next_action\`, \`staff_brief\`, \`record_artifact\`, and \`advance\` as appropriate; use the user's connected Atlassian MCP for Jira operations when directed.
+- Newly created tasks remain in To Do and unassigned. A real user move to the configured start column triggers the Jira Listener. Never fake a webhook or skip gates. Move to Done only when \`next_action\` authorizes an evidence-backed PreWork closure for an unreproducible Bug or a task/story with no remaining work.
+- Confirm the company's Jira source and Listener status before claiming that background automation is active.
+- Keep replies in the user's language. State the selected mode, specialist/provider when known, workflow stage, and any user decision needed.
+
+## Registered PTY terminal
+
+- When a company repo has a user-registered terminal (\`holding terminal register\`), prefer the \`agents-holding-terminal\` MCP tools (\`terminal_status\` to discover live sessions, \`dispatch_terminal\` to execute build/test/shell commands inside that exact company/repo PTY) instead of guessing or running in an unregistered shell.
+
+## Deterministic local commands
+
+- For zero-token local commands (status, staff list, key show, billing, jira list, update), prefer running \`holding <noun> <verb>\` directly in the shell when \`holding\` is on PATH, or call the \`agents-holding\` MCP \`cli\` tool otherwise.
+${SKILL_MARKER}
+`;
+
+function hasBin(bin, env = process.env) {
+  try {
+    execFileSync("/bin/sh", ["-c", `command -v ${bin}`], { stdio: "ignore", env });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function detectClients({ home = homedir(), env = process.env, checkApps = true } = {}) {
+  const antigravity =
+    existsSync(join(home, ".gemini", "config")) ||
+    existsSync(join(home, ".gemini", "antigravity")) ||
+    existsSync(join(home, ".gemini", "antigravity-cli")) ||
+    hasBin("agy", env) ||
+    (checkApps && (existsSync("/Applications/Antigravity.app") || existsSync(join(home, "Applications", "Antigravity.app"))));
+
+  const gemini =
+    existsSync(join(home, ".gemini", "settings.json")) ||
+    hasBin("gemini", env);
+
+  return { antigravity, gemini };
+}
+
+export function mergeMcpServerConfig(filePath, serverEntry, serverName = "agents-holding") {
+  let obj = {};
+  if (existsSync(filePath)) {
+    const raw = readFileSync(filePath, "utf8").trim();
+    if (raw) {
+      try {
+        obj = JSON.parse(raw);
+      } catch (err) {
+        return { path: filePath, updated: false, skipped: true, reason: `invalid JSON (${err.message})` };
+      }
+    }
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return { path: filePath, updated: false, skipped: true, reason: "root JSON value is not an object" };
+  }
+  obj.mcpServers = obj.mcpServers && typeof obj.mcpServers === "object" && !Array.isArray(obj.mcpServers)
+    ? obj.mcpServers
+    : {};
+  const prev = obj.mcpServers[serverName];
+  const next = { ...serverEntry };
+  if (JSON.stringify(prev) === JSON.stringify(next)) {
+    return { path: filePath, updated: false, alreadyCurrent: true };
+  }
+  obj.mcpServers[serverName] = next;
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, JSON.stringify(obj, null, 2) + "\n", { mode: 0o600 });
+  return { path: filePath, updated: true };
+}
+
+export function writeSkillIfManaged(filePath, content = UNIVERSAL_CEO_SKILL) {
+  if (existsSync(filePath)) {
+    const cur = readFileSync(filePath, "utf8");
+    if (cur === content) return { path: filePath, updated: false, alreadyCurrent: true };
+    // Never overwrite a user's hand-edited skill unless it carries our sync marker or is the legacy Codex-only skill.
+    if (!cur.includes(SKILL_MARKER) && !cur.includes("# agents-holding CEO for Codex")) {
+      return { path: filePath, updated: false, skipped: true, reason: "custom skill present" };
+    }
+  }
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, content, "utf8");
+  return { path: filePath, updated: true };
+}
+
+function resolveStableNodeBin() {
+  for (const p of ["/opt/homebrew/bin/node", "/usr/local/bin/node"]) {
+    if (existsSync(p)) return p;
+  }
+  return process.execPath || "node";
+}
+
+export function syncAgentClients({
+  home = homedir(),
+  env = process.env,
+  scriptsDir = here,
+  nodeBin = resolveStableNodeBin(),
+  forceAntigravity = false,
+  forceGemini = false,
+  checkApps = true,
+} = {}) {
+  const detected = detectClients({ home, env, checkApps });
+  const wantAntigravity = forceAntigravity || detected.antigravity;
+  const wantGemini = forceGemini || detected.gemini;
+
+  const bridgePath = resolve(scriptsDir, "mcp-stdio-bridge.mjs");
+  const terminalPath = resolve(scriptsDir, "terminal-mcp.mjs");
+  const serverEntry = { command: nodeBin, args: [bridgePath] };
+  const terminalEntry = { command: nodeBin, args: [terminalPath] };
+  const results = { antigravity: [], gemini: [], skills: [] };
+
+  if (wantAntigravity) {
+    const targets = [join(home, ".gemini", "config", "mcp_config.json")];
+    if (existsSync(join(home, ".gemini", "antigravity"))) {
+      targets.push(join(home, ".gemini", "antigravity", "mcp_config.json"));
+    }
+    if (existsSync(join(home, ".gemini", "antigravity-cli"))) {
+      targets.push(join(home, ".gemini", "antigravity-cli", "mcp_config.json"));
+    }
+    for (const t of targets) {
+      results.antigravity.push(mergeMcpServerConfig(t, serverEntry, "agents-holding"));
+      results.antigravity.push(mergeMcpServerConfig(t, terminalEntry, "agents-holding-terminal"));
+    }
+    results.skills.push(writeSkillIfManaged(join(home, ".gemini", "config", "skills", "agents-holding-ceo", "SKILL.md")));
+  }
+
+  if (wantGemini) {
+    results.gemini.push(mergeMcpServerConfig(join(home, ".gemini", "settings.json"), serverEntry, "agents-holding"));
+    results.gemini.push(mergeMcpServerConfig(join(home, ".gemini", "settings.json"), terminalEntry, "agents-holding-terminal"));
+    results.skills.push(writeSkillIfManaged(join(home, ".gemini", "skills", "agents-holding-ceo", "SKILL.md")));
+  }
+
+  if (wantAntigravity || wantGemini || existsSync(join(home, ".agents", "skills", "agents-holding-ceo", "SKILL.md"))) {
+    results.skills.push(writeSkillIfManaged(join(home, ".agents", "skills", "agents-holding-ceo", "SKILL.md")));
+  }
+
+  return { detected: { antigravity: wantAntigravity, gemini: wantGemini }, bridgePath, terminalPath, results };
+}
+
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const args = new Set(process.argv.slice(2));
+  const forceAll = args.has("--all");
+  const out = syncAgentClients({
+    forceAntigravity: forceAll || args.has("--antigravity") || args.has("--agy"),
+    forceGemini: forceAll || args.has("--gemini"),
+  });
+  if (args.has("--json")) {
+    console.log(JSON.stringify(out, null, 2));
+    process.exit(0);
+  }
+  const lines = [];
+  if (out.detected.antigravity) {
+    const paths = [...new Set(out.results.antigravity.filter((r) => !r.skipped).map((r) => r.path))];
+    lines.push(`Antigravity MCP + Terminal ready (${paths.join(", ")})`);
+  }
+  if (out.detected.gemini) {
+    const paths = [...new Set(out.results.gemini.filter((r) => !r.skipped).map((r) => r.path))];
+    lines.push(`Gemini CLI MCP + Terminal ready (${paths.join(", ")})`);
+  }
+  const skills = out.results.skills.filter((r) => r.updated).map((r) => r.path);
+  if (skills.length) lines.push(`CEO skill synced (${skills.length} path${skills.length > 1 ? "s" : ""})`);
+  console.log(lines.length ? lines.join(" · ") : "Antigravity / Gemini CLI not detected (pass --antigravity or --gemini to force)");
+}

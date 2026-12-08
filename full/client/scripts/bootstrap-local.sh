@@ -82,12 +82,17 @@ else progress 4/5 "already paired or no pairing code (skipped)"; fi
 
 progress 4/5 "sync agent commands and local shortcuts"
 SYNC=(); [ -d "$HOME/.claude" ] && SYNC+=(--claude)
+[ -f "$HOME/.gemini/settings.json" ] || command -v gemini >/dev/null 2>&1 && SYNC+=(--gemini)
+[ -d "$HOME/.gemini/config" ] || [ -d "$HOME/.gemini/antigravity" ] || [ -d "$HOME/.gemini/antigravity-cli" ] || command -v agy >/dev/null 2>&1 && SYNC+=(--antigravity)
 # Codex uses its shell escape (`!holding`) for the zero-model path; generated prompt files still invoke the model.
 [ -d "$HOME/.codex" ] && SYNC+=(--dir "$HOME/.grok/commands")
 if [ -x "$DEST/scripts/sync-commands.sh" ]; then
   bash "$DEST/scripts/sync-commands.sh" ${SYNC[@]+"${SYNC[@]}"} 2>&1 | tail -5 | sed 's/^/[bootstrap 4\/5] /' || true
 else
   progress 4/5 "sync-commands.sh missing (agent should call setup_commands)"
+fi
+if [ -f "$DEST/scripts/sync-agent-clients.mjs" ] && command -v node >/dev/null 2>&1; then
+  node "$DEST/scripts/sync-agent-clients.mjs" 2>&1 | sed 's/^/[bootstrap 4\/5] /' || true
 fi
 
 # first CLI call reports this client's version to the server (turns off the install notice in chat)

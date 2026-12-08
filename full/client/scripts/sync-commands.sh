@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# holding setup sync [--owner] [--claude] [--dir DIR]: write the server's slash commands as Grok command files.
+# holding setup sync [--owner] [--claude] [--gemini] [--antigravity] [--dir DIR]: write the server's slash commands as agent command files.
 # Grok CLI does not show MCP prompts as slash commands; it loads ~/.grok/commands/<name>.md. This fetches prompts/list +
 # prompts/get (request=$ARGUMENTS) and writes one file per command, refreshing on every run (stale ones it wrote are removed).
 # One file per noun (/staff, /task, /key ...); the verb is the first argument (/staff add). No Node needed (curl + macOS osascript).
@@ -23,10 +23,12 @@ security() {
 }
 # <<< ah_kc_guard
 MCP_URL="${AH_MCP_URL:-https://mznrffnvmhmiudvfuquk.supabase.co/functions/v1/mcp}"
-OWNER=""; CLAUDE=""; HOOK=1; DIRS=()
-while [ $# -gt 0 ]; do case "$1" in --owner) OWNER=1;; --claude) CLAUDE=1;; --no-hook) HOOK="";; --dir) DIRS+=("$2"); shift;; *) echo "unknown option $1" >&2; exit 2;; esac; shift; done
+OWNER=""; CLAUDE=""; GEMINI=""; ANTIGRAVITY=""; HOOK=1; DIRS=()
+while [ $# -gt 0 ]; do case "$1" in --owner) OWNER=1;; --claude) CLAUDE=1;; --gemini) GEMINI=1;; --antigravity|--agy) ANTIGRAVITY=1;; --no-hook) HOOK="";; --dir) DIRS+=("$2"); shift;; *) echo "unknown option $1" >&2; exit 2;; esac; shift; done
 [ ${#DIRS[@]} -gt 0 ] || DIRS=("$HOME/.grok/commands"); [ -n "$CLAUDE" ] && DIRS+=("$HOME/.claude/commands")
+if [ -z "$GEMINI" ] && { [ -f "$HOME/.gemini/settings.json" ] || command -v gemini >/dev/null 2>&1; }; then GEMINI=1; fi
 MARK="<!-- synced by agents-holding (holding setup sync); edits are overwritten -->"
+TOML_MARK="# synced by agents-holding (holding setup sync); edits are overwritten"
 kc() { security find-generic-password -s "$1" -a "$USER" -w 2>/dev/null; }
 if [ -n "$OWNER" ]; then KEY="$(kc agents-holding-owner-admin-key)" || { echo "no owner key in the Keychain (agents-holding-owner-admin-key)" >&2; exit 1; }
 else KEY="${AGENTS_HOLDING_KEY:-$(kc "${AH_KC_LICENSE:-agents-holding-license}" || true)}"; fi
@@ -52,10 +54,25 @@ for name in $names; do
       const t=j.result.messages.map(m=>m.content.text).join("\n");const d=(p.description||a[2]).replace(/\n/g," ");
       return "---\ndescription: "+JSON.stringify(d)+"\n---\n"+t+"\n\nUser arguments: $ARGUMENTS\n"+a[3]+"\n"' "$tmp/p.json" "$tmp/list.json" "$name" "$MARK" > "$tmp/$file.md"
   for d in "${DIRS[@]}"; do cp "$tmp/$file.md" "$d/$file.md"; done
+  if [ -n "$GEMINI" ]; then
+    mkdir -p "$HOME/.gemini/commands"
+    js 'const L=JSON.parse($.NSString.stringWithContentsOfFileEncodingError(a[1],4,null).js).result.prompts;const p=L.find(x=>x.name===a[2])||{};
+        const t=j.result.messages.map(m=>m.content.text).join("\n").replace(/\$ARGUMENTS/g,"{{args}}");const d=(p.description||a[2]).replace(/\n/g," ");
+        return a[3]+"\ndescription = "+JSON.stringify(d)+"\nprompt = "+JSON.stringify(t+"\n\nUser arguments: {{args}}")+"\n"' "$tmp/p.json" "$tmp/list.json" "$name" "$TOML_MARK" > "$HOME/.gemini/commands/$file.toml"
+  fi
   written="$written$file "; n=$((n+1))
 done
 for d in "${DIRS[@]}"; do for f in "$d"/*.md; do [ -e "$f" ] || continue; b="$(basename "$f" .md)"
   case "$written" in *" $b "*) ;; *) grep -qF "$MARK" "$f" && rm -f "$f" && echo "removed stale /$b";; esac; done; done
+if [ -n "$GEMINI" ] && [ -d "$HOME/.gemini/commands" ]; then
+  for f in "$HOME/.gemini/commands"/*.toml; do [ -e "$f" ] || continue; b="$(basename "$f" .toml)"
+    case "$written" in *" $b "*) ;; *) grep -qF "$TOML_MARK" "$f" && rm -f "$f" && echo "removed stale Gemini /$b";; esac; done
+fi
+SD_SELF="$(cd "$(dirname "$0")" && pwd)"
+if [ -f "$SD_SELF/sync-agent-clients.mjs" ] && command -v node >/dev/null 2>&1; then
+  SYNC_FLAGS=(); [ -n "$GEMINI" ] && SYNC_FLAGS+=(--gemini); [ -n "$ANTIGRAVITY" ] && SYNC_FLAGS+=(--antigravity)
+  node "$SD_SELF/sync-agent-clients.mjs" ${SYNC_FLAGS[@]+"${SYNC_FLAGS[@]}"} >/dev/null 2>&1 || true
+fi
 if [ -n "$HOOK" ]; then # zero-model path: Grok UserPromptSubmit hook (global; Grok runs it after folder trust)
   SD="$(cd "$(dirname "$0")" && pwd)"
   if [ ! -f "$SD/ah-hook.sh" ] || [ ! -f "$SD/ah-cli.sh" ]; then SD="$HOME/.agents-holding/lite"; mkdir -p "$SD"

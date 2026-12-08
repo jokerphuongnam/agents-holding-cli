@@ -1,6 +1,6 @@
-// Which local CLI the lean runner drives: grok (default) | claude (Claude Code) | codex (Codex CLI).
+// Which local CLI the lean runner drives: grok (default) | claude (Claude Code) | codex (Codex CLI) | gemini (Gemini CLI) | antigravity (Antigravity CLI `agy`).
 // Choose with AH_AGENT, else per company ~/.config/agents-holding/state/<company>/agent.json {"agent","model","text_model"}, else the repo's
-// projects.json settings.agent (holding project add --agent A), else grok. `holding company set agent <grok|claude|codex> [--model M] [--text-model M]` writes agent.json.
+// projects.json settings.agent (holding project add --agent A), else grok. `holding company set agent <grok|claude|codex|gemini|antigravity> [--model M] [--text-model M]` writes agent.json.
 // Models: AH_MODEL / AH_TEXT_MODEL override everything.
 // Every call stays tool-light and MCP-free (the runner talks to the server itself), one fresh session, JSON result + token usage.
 import { loadJsonc, writeJsonc } from "./staff-config.mjs";
@@ -20,12 +20,14 @@ export function providerIds(home = process.env.HOME || homedir(), g = loadGlobal
   return [...new Set([...AGENTS, ...Object.keys(g.providers ?? {}), ...custom])];
 }
 
-export const AGENTS = ["grok", "claude", "codex"];
+export const AGENTS = ["grok", "claude", "codex", "gemini", "antigravity"];
 /** Cheap model for text stages (plan/question), default model for the coding call (null = the CLI/account default). */
 export const DEFAULT_MODELS = {
   grok: { text: "grok-4.7-build-fast", code: null },
   claude: { text: "haiku", code: null },
   codex: { text: null, code: null }, // codex: account default model, low reasoning effort for text stages
+  gemini: { text: "gemini-2.5-flash", code: "gemini-2.5-pro" },
+  antigravity: { text: null, code: null },
 };
 export const CLAUDE_CODE_TOOLS = "Bash,Read,Edit,Write,Grep,Glob,Task";
 
@@ -67,6 +69,7 @@ function normalizeStaffSettings(staff = {}) {
 /** holding staff set / staff unset: per-company mapping staff.<role> = {provider, model, effort} in state/<company>/agent.json. */
 export function setStaff(home, company, role, m) {
   if (role === "ceo" && m) throw new Error("the CEO is always your current chat session; it has no provider binding");
+  if (m?.provider === "agy") m = { ...m, provider: "antigravity" };
   if (m?.command) m = Object.fromEntries(Object.entries(m).filter(([k, v]) => CMD_FIELDS.includes(k) && v !== undefined && v !== null && v !== "")); // fixed command binding
   if (m?.command) m.command = String(m.command).trim();
   else if (m?.provider) m = { ...m, command: undefined };
@@ -79,6 +82,7 @@ export function setStaff(home, company, role, m) {
   return staff[role] ?? null;
 }
 export function saveAgentCfg(home, company, o) {
+  if (o.agent === "agy") o = { ...o, agent: "antigravity" };
   if (o.agent && !providerIds(home).includes(o.agent)) throw new Error(`agent must be one of ${providerIds(home).join("|")}`);
   mkdirSync(join(home, ".config/agents-holding/state", company), { recursive: true, mode: 0o700 });
   const next = { ...loadAgentCfg(home, company), ...o };
@@ -98,7 +102,8 @@ export function resolveAgent({ env = process.env, cfg = {}, text, role = null, s
   // the invalid provider name "[object Object]" before command/model selection.
   const company = normalizeStaffSettings(cfg);
   const gd = global.default ?? {};
-  const agent = String(env.AH_AGENT || st.provider || company.provider || gd.provider || "grok").toLowerCase();
+  const rawAgent = String(env.AH_AGENT || st.provider || company.provider || gd.provider || "grok").toLowerCase();
+  const agent = rawAgent === "agy" ? "antigravity" : rawAgent;
   const provs = { ...(global.providers ?? {}), ...(cfg.providers ?? {}) }; // company-local provider defs win
   const ids = providerIds(env.HOME || homedir(), { providers: provs });
   if (!ids.includes(agent)) throw new Error(`provider ${agent}: use ${ids.join("|")}`);
@@ -108,7 +113,7 @@ export function resolveAgent({ env = process.env, cfg = {}, text, role = null, s
   // reasoning effort (low|medium|high): AH_EFFORT > staff.<role>.effort > company effort (text_effort for text calls) > codex text default low
   let effort = String(env.AH_EFFORT || st.effort || (text ? company.text_effort || company.effort : company.effort) || gd.effort || (agent === "codex" && text ? "low" : "")).toLowerCase() || null;
   if (effort && !EFFORTS.includes(effort)) effort = null;
-  const bin = env[`AH_${agent.toUpperCase().replace(/-/g, "_")}_BIN`] || (agent === "grok" ? env.GROK_BIN : null) || pd.bin || agent;
+  const bin = env[`AH_${agent.toUpperCase().replace(/-/g, "_")}_BIN`] || (agent === "antigravity" ? env.AH_AGY_BIN : null) || (agent === "grok" ? env.GROK_BIN : null) || pd.bin || (agent === "antigravity" ? "agy" : agent);
   const command = env.AH_AGENT ? null : (st.command || (!st.provider && company.command) || null); // fixed launch command: staff > company default
   const binding = command ? { ...company, ...st, command, model: st.model ?? company.model ?? null, effort: st.effort ?? company.effort ?? null } : null;
   const fallback = (Array.isArray(st.fallback) ? st.fallback : st.fallback ? [st.fallback] : []).map(String).filter(Boolean); // per-staff fallback commands (agents.jsonc)
@@ -139,6 +144,14 @@ export function codexArgs({ model, text, prompt, schemaFile, system, effort, con
   // read-only.
   return ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "-s", text ? "read-only" : "danger-full-access", "--output-schema", schemaFile,
     ...(model ? ["-m", model] : []), ...(effort || text ? ["-c", `model_reasoning_effort="${effort ?? "low"}"`] : []), ...(context || system ? ["-c", `developer_instructions=${JSON.stringify([system, context].filter(Boolean).join("\n\n"))}`] : []), prompt];
+}
+export function geminiArgs({ model, text, prompt, system }) {
+  const fullPrompt = system ? `${system}\n\n${prompt}` : prompt;
+  return ["-p", fullPrompt, "--output-format", "json", ...(model ? ["--model", model] : []), ...(text ? [] : ["--approval-mode", "yolo"])];
+}
+export function antigravityArgs({ model, text, prompt, system }) {
+  const fullPrompt = system ? `${system}\n\n${prompt}` : prompt;
+  return ["-p", fullPrompt, "--output-format", "json", ...(model ? ["--model", model] : []), ...(text ? [] : ["--dangerously-skip-permissions"])];
 }
 
 /** Lean CODEX_HOME: auth only (symlink), no MCP servers / custom prompts -> small, predictable context. */
@@ -175,6 +188,61 @@ export function parseCodex(stdout, model = null) {
     if (e.type === "turn.failed" || e.type === "error") error = e.error?.message ?? e.message ?? "error";
   }
   return { result: error ? {} : firstJson(msg) ?? (msg ? { summary: msg } : {}), usage, error };
+}
+function sumGeminiStats(stats) {
+  if (!stats || typeof stats !== "object") return null;
+  if (typeof stats.inputTokens === "number" || typeof stats.outputTokens === "number") {
+    return { input: stats.inputTokens ?? 0, output: stats.outputTokens ?? 0, cached: stats.cachedTokens ?? 0, reasoning: 0, calls: 1 };
+  }
+  const models = stats.models && typeof stats.models === "object" ? Object.values(stats.models) : [];
+  if (!models.length) return null;
+  let input = 0, output = 0, cached = 0, calls = 0;
+  for (const m of models) {
+    const t = m?.tokens ?? {};
+    input += t.prompt ?? t.input ?? 0;
+    output += t.candidates ?? t.output ?? 0;
+    cached += t.cached ?? 0;
+    calls += m?.api?.totalRequests ?? 1;
+  }
+  return { input, output, cached, reasoning: 0, calls: calls || 1 };
+}
+/** Gemini CLI `-p --output-format json`: `{response, stats}` or `{structuredOutput|result, usageMetadata|usage}`. */
+export function parseGemini(stdout, model = null) {
+  const raw = String(stdout ?? "").trim();
+  let j = null; try { j = JSON.parse(raw); } catch { j = firstJson(raw); }
+  if (!j || typeof j !== "object") return { result: raw ? { summary: raw } : {}, usage: null, error: null };
+  const err = j.error ? (typeof j.error === "string" ? j.error : j.error.message ?? JSON.stringify(j.error)) : null;
+  const payload = j.structuredOutput ?? j.structured_output ?? j.result ?? j.response;
+  const result = err ? {} : (typeof payload === "object" && payload !== null ? payload : firstJson(payload) ?? (typeof payload === "string" && payload ? { summary: payload } : j));
+  const u = j.usageMetadata ?? j.usage ?? null;
+  const fromStats = sumGeminiStats(j.stats);
+  const usage = fromStats
+    ? { ...fromStats, model: (j.stats?.models && Object.keys(j.stats.models)[0]) || model }
+    : u ? { input: u.promptTokenCount ?? u.input_tokens ?? u.input ?? 0, output: u.candidatesTokenCount ?? u.output_tokens ?? u.output ?? 0, cached: u.cachedContentTokenCount ?? u.cached_tokens ?? u.cached ?? 0, reasoning: 0, calls: 1, model } : null;
+  return { result, usage, error: err };
+}
+/** Antigravity CLI `agy -p --output-format json`: single JSON object or NDJSON stream. */
+export function parseAntigravity(stdout, model = null) {
+  const raw = String(stdout ?? "").trim();
+  let j = null;
+  try { j = JSON.parse(raw); } catch {
+    for (const line of raw.split("\n").reverse()) {
+      const t = line.trim();
+      if (!t.startsWith("{")) continue;
+      try { j = JSON.parse(t); break; } catch {}
+    }
+    j ??= firstJson(raw);
+  }
+  if (!j || typeof j !== "object") return { result: raw ? { summary: raw } : {}, usage: null, error: null };
+  const err = j.is_error || j.error ? String(j.error?.message ?? j.error ?? j.result ?? "error") : null;
+  const payload = j.structuredOutput ?? j.structured_output ?? j.result ?? j.response ?? j.text ?? j.content;
+  const result = err ? {} : (typeof payload === "object" && payload !== null ? payload : firstJson(payload) ?? (typeof payload === "string" && payload ? { summary: payload } : j));
+  const u = j.usageMetadata ?? j.usage ?? null;
+  const fromStats = sumGeminiStats(j.stats);
+  const usage = fromStats
+    ? { ...fromStats, model: j.model ?? model }
+    : u ? { input: u.promptTokenCount ?? u.input_tokens ?? u.input ?? 0, output: u.candidatesTokenCount ?? u.output_tokens ?? u.output ?? 0, cached: u.cachedContentTokenCount ?? u.cached_tokens ?? u.cached ?? 0, reasoning: 0, calls: j.num_turns ?? 1, model: j.model ?? model } : null;
+  return { result, usage, error: err };
 }
 
 /** Remembered per-role bindings (the user's preference), prefilled by holding provider set / staff add / project add: ~/.config/agents-holding/agent-defaults.json */

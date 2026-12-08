@@ -37,7 +37,7 @@ usage: holding <noun> <verb> [args]   (chat: /<noun> <verb> ...; no verb = list/
   company create [name] [--parent P]   (name optional = this folder; also: holding create company [name]) | rename <c> <name> | pause|resume|archive <c> | delete <c> --confirm <c> | move <c> --parent <P|none>
   company staff move <role> <from> <to> | staff assign <role> <c> | link <c> <KEY> | unlink <c> | config [c] [set|unset <key> <value>] | config defaults
   company migrate <local company folder> [--parent P] [--dry-run]   (bring an older local company into holding; originals kept)
-  company set lang <code|auto> | communication [jira+chat|chat] | auto-pr on|off | convention "<text>" | agent [grok|claude|codex] [--model M]
+  company set lang <code|auto> | communication [jira+chat|chat] | auto-pr on|off | convention "<text>" | agent [grok|claude|codex|gemini|antigravity] [--model M]
   listener start [--repo DIR] | restart [--repo DIR] | stop | status [--server] | logs [-f] | autostart on|off | run [--repo DIR] [--once]
   jira connect [--switch] | status | logout   (OAuth in Keychain; legacy: jira connect <site> <email>) | setup-workflow <site> <email> <KEY> [--board-id ID] [--dry-run] | connect-events '<setup_url>' | sources
   jira list [column] | show KEY | board | columns plan|verify|apply|restore <board-id> (--one-per-status | --layout FILE) [--project KEY] [--confirm] [--backup FILE] | add "title" [desc] | move KEY <column> | comment KEY "text" | edit KEY [--description-file FILE] [--label-add L] [--label-remove L] [--assignee ACCOUNT_ID] [--fields-json JSON]   [--project KEY] | listen
@@ -48,7 +48,7 @@ usage: holding <noun> <verb> [args]   (chat: /<noun> <verb> ...; no verb = list/
   billing [vi|en] | billing usage [days]
   usage [--by day|staff] [--key ref]   plan + credits bar this period (own key; owner: --key)
   status [--server] | doctor [--repo DIR] [--server] | notify on|off
-  setup sync [--owner] [--claude] | setup open '<setup_url>'
+  setup sync [--owner] [--claude] [--gemini] [--antigravity] | setup open '<setup_url>'
   habit list | edit | clear
   flow show | list                    (edit a flow with /flow edit in your agent)
   --all (status, task list, task history, jira list, jira board, billing usage, staff list): every local company
@@ -113,7 +113,7 @@ case "$noun" in
     test) exec node "$here/staff-test.mjs" "$@" ;;
     *) usage ;; esac ;;
   task) case "$verb" in ""|list|history|plan|set) [ -z "$verb" ] && verb=list; srv "$@" ;;
-    add|split) echo "/task $verb needs the agent: run it inside grok/claude/codex (e.g. /task $verb ...)." >&2; exit 2 ;;
+    add|split) echo "/task $verb needs the agent: run it inside grok/claude/codex/gemini/antigravity (e.g. /task $verb ...)." >&2; exit 2 ;;
     *) usage ;; esac ;;
   provider) case "$verb" in
     ""|list) node "$here/providers-cli.mjs" "$@"; echo; exec node "$here/bind-cli.mjs" remembered ;;
@@ -196,7 +196,7 @@ case "$noun" in
     connect-events) exec bash "$here/jira-register-webhook.sh" "$@" ;;
     sources) srv "$@" ;;
     ""|list|show|board|columns|add|move|comment|edit|update) exec node "$here/jira.mjs" "${verb:-list}" "$@" ;;
-    setup) echo "/jira setup needs the agent: run it inside grok/claude/codex." >&2; exit 2 ;;
+    setup) echo "/jira setup needs the agent: run it inside grok/claude/codex/gemini/antigravity." >&2; exit 2 ;;
     *) usage ;; esac ;;
   inbox) case "$verb" in ""|list|reply|dismiss) exec node "$here/inbox-cli.mjs" "${verb:-list}" "$@" ;; *) exec node "$here/inbox-cli.mjs" list "$verb" "$@" ;; esac ;;
   ceo) [ -n "$verb" ] && exec node "$here/inbox-cli.mjs" ceo "$verb" "$@"
@@ -213,7 +213,7 @@ case "$noun" in
   report) srv "$@" ;;  # report hub: server decides which types/keys the caller may see
   setup) case "$verb" in sync) exec bash "$here/sync-commands.sh" "$@" ;; open) exec bash "$here/open-setup.sh" "$@" ;; *) usage ;; esac ;;
   habit) case "$verb" in ""|list|edit|clear) exec node "$here/habits.mjs" "${verb:-list}" "$@" ;; *) usage ;; esac ;;
-  flow) case "$verb" in ""|show|list) srv "$@" ;; *) echo "/flow $verb needs the agent: run it inside grok/claude/codex." >&2; exit 2 ;; esac ;;
+  flow) case "$verb" in ""|show|list) srv "$@" ;; *) echo "/flow $verb needs the agent: run it inside grok/claude/codex/gemini/antigravity." >&2; exit 2 ;; esac ;;
   security) srv "$@" ;;  # server decides; non-admins get the same help as an unknown command
   owner) srv "$@" ;;  # owner-only (owner contact show|set); others get the unknown-command help
   *) usage ;;

@@ -32,6 +32,21 @@ for d in "$HOME/.grok/commands" "$HOME/.claude/commands" "$HOME/.codex/prompts" 
   [ -d "$d" ] || continue
   for f in "$d"/*.md; do [ -e "$f" ] || continue; grep -qF "$MARK" "$f" 2>/dev/null && rm -f "$f" || true; done
 done
+TOML_MARK='# synced by agents-holding (holding setup sync); edits are overwritten'
+if [ -d "$HOME/.gemini/commands" ]; then
+  for f in "$HOME/.gemini/commands"/*.toml; do [ -e "$f" ] || continue; grep -qF "$TOML_MARK" "$f" 2>/dev/null && rm -f "$f" || true; done
+fi
+if command -v node >/dev/null; then
+  for cfg in "$HOME/.gemini/config/mcp_config.json" "$HOME/.gemini/antigravity/mcp_config.json" "$HOME/.gemini/antigravity-cli/mcp_config.json" "$HOME/.gemini/settings.json"; do
+    [ -f "$cfg" ] || continue
+    node -e 'const fs=require("fs"),p=process.argv[1];let j;try{j=JSON.parse(fs.readFileSync(p,"utf8"))}catch{process.exit(0)}
+      if(!j.mcpServers)process.exit(0);let ch=false;
+      for(const [k,needle] of [["agents-holding","mcp-stdio-bridge.mjs"],["agents-holding-terminal","terminal-mcp.mjs"]]){
+        const e=j.mcpServers[k];if(e&&JSON.stringify(e).includes(needle)){delete j.mcpServers[k];ch=true;}
+      }
+      if(ch)fs.writeFileSync(p,JSON.stringify(j,null,2)+"\n")' "$cfg" || true
+  done
+fi
 
 echo "[uninstall 3/4] remove holding symlink + client files"
 rm -f "$HOME/.local/bin/holding"
