@@ -10,7 +10,8 @@ Every command you can use with your key. In chat, type `/holding <command>` (for
 |---|---|---|
 | `holding help [group\|command]` | All commands your key can use | `holding help staff` |
 | `holding setup sync [--claude]` | Install the slash commands into your agent | `holding setup sync` |
-| `holding doctor [--server]` | Check every setup step | `holding doctor` |
+| `holding doctor [--server]` | Check this Mac locally; `--server` checks setup across your companies and works outside a company repo | `holding doctor --server` |
+| `holding scope` | Show which commands need a company, work across companies, or run locally | `holding scope` |
 | `holding status` | Status of your setup and notifications | `holding status` |
 
 ## License key
