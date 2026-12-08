@@ -25,7 +25,7 @@ function roleParent(text) {
   return m ? m[1].toLowerCase() : null;
 }
 function roleCatalog(repo, dir) {
-  const roots = [join(repo, ".grok/agents"), join(repo, ".claude/agents"), join(repo, ".codex/agents")];
+  const roots = [join(repo, ".grok/agents"), join(repo, ".claude/agents"), join(repo, ".codex/agents"), join(repo, ".gemini/agents")];
   const byId = new Map();
   for (const root of roots) for (const p of walk(root)) {
     if (!p.endsWith(".md") || /README/i.test(p) || /\s+[23]\.md$/i.test(p)) continue;

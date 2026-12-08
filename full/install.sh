@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # agents-holding (full version) OPTIONAL client installer for macOS: only needed for the background Jira listener/runner.
 # For chat use you don't need it: add the MCP URL to your agent and sign in with your license key (see full/SETUP.md).
-#   curl -fsSL https://raw.githubusercontent.com/jokerphuongnam/agents-holding-cli/main/full/install.sh | bash -s -- [--agent grok,claude,codex]
+#   curl -fsSL https://raw.githubusercontent.com/jokerphuongnam/agents-holding-cli/main/full/install.sh | bash -s -- [--agent grok,claude,codex,gemini,antigravity]
 # Installs the client into ~/.agents-holding, links `holding` into ~/.local/bin, stores your license key in the macOS Keychain
 # (service agents-holding-license; typed at a hidden prompt, never written to a file) and configures MCP clients with a
-# Keychain-backed bearer header (Codex, Claude Code, and Grok).
-# Options: --agent LIST (grok,claude,codex | all | none; default: the ones installed), --no-key. Env: AH_INSTALL_DIR, AH_SRC=<checkout>.
+# Keychain-backed bearer header / stdio bridge (Codex, Claude Code, Grok, Gemini CLI, and Antigravity).
+# Options: --agent LIST (grok,claude,codex,gemini,antigravity | all | none; default: the ones installed), --no-key. Env: AH_INSTALL_DIR, AH_SRC=<checkout>.
 set -euo pipefail
 # >>> ah_kc_guard (canonical: full/lib/kc-guard.sh): macOS `security` resolves the default keychain from $HOME; under a
 # temporary/fake HOME it finds none and pops "keychain not found / restore keychain" dialogs. Pin every *-generic-password
@@ -88,12 +88,19 @@ ah_menu() {
   printf -v "$__v" '%s' $((__c + 1)); return 0
 }
 # <<< ah_menu
-has() { command -v "$1" >/dev/null || { [ "$1" = grok ] && [ -x "$HOME/.grok/bin/grok" ]; }; }
+has() {
+  case "$1" in
+    grok) command -v grok >/dev/null || [ -x "$HOME/.grok/bin/grok" ] ;;
+    antigravity|agy) command -v agy >/dev/null || [ -d "$HOME/.gemini/config" ] || [ -d "$HOME/.gemini/antigravity" ] || [ -d "$HOME/.gemini/antigravity-cli" ] || [ -d "/Applications/Antigravity.app" ] || [ -d "$HOME/Applications/Antigravity.app" ] ;;
+    gemini) command -v gemini >/dev/null || [ -f "$HOME/.gemini/settings.json" ] ;;
+    *) command -v "$1" >/dev/null ;;
+  esac
+}
 AGENTS_GIVEN="$AGENTS"
-if [ -z "$AGENTS" ]; then for a in grok claude codex; do has $a && AGENTS="$AGENTS,$a"; done; AGENTS="${AGENTS#,}"; fi
-if [ -z "$AGENTS_GIVEN" ] && ah_menu ac 1 "Add the agents-holding MCP server to which agents?" "Installed ones (${AGENTS:-none found})" "All (grok, claude, codex)" "None (listener only)"; then
+if [ -z "$AGENTS" ]; then for a in grok claude codex gemini antigravity; do has $a && AGENTS="$AGENTS,$a"; done; AGENTS="${AGENTS#,}"; fi
+if [ -z "$AGENTS_GIVEN" ] && ah_menu ac 1 "Add the agents-holding MCP server to which agents?" "Installed ones (${AGENTS:-none found})" "All (grok, claude, codex, gemini, antigravity)" "None (listener only)"; then
   case "$ac" in 2) AGENTS=all;; 3) AGENTS=none;; esac; fi
-[ "$AGENTS" = all ] && AGENTS="grok,claude,codex"; [ "$AGENTS" = none ] && AGENTS=""
+[ "$AGENTS" = all ] && AGENTS="grok,claude,codex,gemini,antigravity"; [ "$AGENTS" = none ] && AGENTS=""
 
 [ "$(uname)" = Darwin ] || { warn "The listener needs macOS (Keychain, launchd). Other systems: just add the MCP URL (SETUP.md)."; exit 1; }
 command -v node >/dev/null && [ "$(node -p 'typeof WebSocket' 2>/dev/null)" = function ] || warn "Node.js 22+ is needed for the listener: brew install node"
@@ -157,14 +164,22 @@ for a in ${LIST[@]+"${LIST[@]}"}; do case "$a" in
     LINE='export AGENTS_HOLDING_KEY="$(security find-generic-password -s agents-holding-license -a "$USER" -w 2>/dev/null)"'
     grep -qsF 'agents-holding-license' "$PROFILE" || { printf '\n# agents-holding (Grok MCP header; key stays in the Keychain)\n%s\n' "$LINE" >> "$PROFILE"; say "Added the Keychain loader to $PROFILE"; }
     grep -qsF 'AGENTS_HOLDING_DEVICE=' "$PROFILE" || printf '%s\n' 'export AGENTS_HOLDING_DEVICE="$(security find-generic-password -s agents-holding-device -a "$USER" -w 2>/dev/null)"' >> "$PROFILE" ;;
-  *) warn "unknown agent '$a' (grok|claude|codex)";; esac; done
+  gemini)
+    if [ -f "$DEST/scripts/sync-agent-clients.mjs" ] && command -v node >/dev/null; then
+      node "$DEST/scripts/sync-agent-clients.mjs" --gemini && say "Gemini CLI: configured Keychain-backed MCP bridge in ~/.gemini/settings.json + CEO skill"
+    else warn "node not found; run 'holding update' once Node.js 22+ is installed to configure Gemini CLI"; fi ;;
+  antigravity|agy)
+    if [ -f "$DEST/scripts/sync-agent-clients.mjs" ] && command -v node >/dev/null; then
+      node "$DEST/scripts/sync-agent-clients.mjs" --antigravity && say "Antigravity: configured Keychain-backed MCP bridge in ~/.gemini/config/mcp_config.json + CEO skill"
+    else warn "node not found; run 'holding update' once Node.js 22+ is installed to configure Antigravity"; fi ;;
+  *) warn "unknown agent '$a' (grok|claude|codex|gemini|antigravity)";; esac; done
 
-case ",$AGENTS," in *,grok,*) bash "$DEST/scripts/sync-commands.sh" && say "Grok slash commands synced into ~/.grok/commands (refresh: holding setup sync)" || warn "holding setup sync failed; rerun it later";; esac
+case ",$AGENTS," in *,grok,*|*,gemini,*|*,antigravity,*|*,agy,*) bash "$DEST/scripts/sync-commands.sh" && say "Slash commands synced (refresh: holding setup sync)" || warn "holding setup sync failed; rerun it later";; esac
 
 cat <<NEXT
 
 Done. Next (guide: https://github.com/$REPO/blob/main/full/SETUP.md):
-  1. In your repo, register it for the listener:  holding project add --jira-project <KEY> [--agent grok|claude|codex]
-  2. Pick the CLI the listener runs (default grok):  holding company set agent claude     (or codex / grok)
+  1. In your repo, register it for the listener:  holding project add --jira-project <KEY> [--agent grok|claude|codex|gemini|antigravity]
+  2. Pick the CLI the listener runs (default grok):  holding company set agent claude     (or codex / grok / gemini / antigravity)
   3. holding listener start --repo <repo>   then   holding doctor --repo <repo>
 NEXT

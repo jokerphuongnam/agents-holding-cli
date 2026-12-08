@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// holding company set agent [grok|claude|codex] [--model M] [--text-model M] [--effort low|medium|high] [--staff ROLE] [--company ID] (--staff: per-staff override of agent/model): which CLI the listener's lean runner uses
+// holding company set agent [grok|claude|codex|gemini|antigravity] [--model M] [--text-model M] [--effort low|medium|high] [--staff ROLE] [--company ID] (--staff: per-staff override of agent/model): which CLI the listener's lean runner uses
 // for this repo's company (no args = show). Stored in ~/.config/agents-holding/state/<company>/agent.json; AH_AGENT env overrides.
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -28,7 +28,7 @@ if (a[0] === "set" || a[0] === "unset") { // holding staff set <staff> <provider
   console.log(`company ${company}: ${role} - ${c.agent} · ${c.model ?? "default"} - ${c.effort ?? "default"}${r ? "" : " (mapping removed, company/global defaults)"}`);
   process.exit(0);
 }
-const agent = a.find((x) => A.providerIds().includes(x));
+const agent = a.find((x) => x === "agy" || A.providerIds().includes(x));
 const set = Object.fromEntries(Object.entries({ agent, model: opt("--model"), text_model: opt("--text-model"), effort: opt("--effort") }).filter(([, v]) => v !== undefined));
 const staff = opt("--staff");
 if (staff) { const cur = A.loadAgentCfg(homedir(), company); const one = { ...(cur.staff?.[staff] ?? {}), ...(set.agent ? { agent: set.agent } : {}), ...(set.model ? { model: set.model } : {}), ...(set.effort ? { effort: set.effort } : {}) };

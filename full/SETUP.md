@@ -32,6 +32,14 @@ curl -fsSL https://raw.githubusercontent.com/jokerphuongnam/agents-holding-cli/m
 grok mcp add --transport http agents-holding https://mznrffnvmhmiudvfuquk.supabase.co/functions/v1/mcp
 ```
 
+**Gemini CLI & Antigravity (IDE / App / `agy`)** — tự động cấu hình khi chạy `holding update` hoặc `full/connect.sh` (dùng Keychain qua `mcp-stdio-bridge.mjs`, không ghi key ra file):
+
+```bash
+holding update
+# hoặc ép cài rõ:
+node ~/.agents-holding/scripts/sync-agent-clients.mjs --gemini --antigravity
+```
+
 **Cursor** — Settings → MCP → Add server, URL:
 
 ```

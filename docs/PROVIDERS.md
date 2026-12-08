@@ -14,8 +14,8 @@ into it.
 - **Codex:** native subagent workflows are enabled in the lean `CODEX_HOME`.
 - **Claude Code:** the `Task` tool is available for coding staff.
 - **Grok:** staff runs do not pass `--no-subagents`.
-- **Gemini CLI:** use Gemini's native subagent/remote-subagent mode when a
-  Gemini adapter is configured; a plain command binding is legacy mode.
+- **Gemini CLI:** built-in `gemini` provider (`gemini -p --output-format json`, context via `GEMINI_SYSTEM_MD`, `--approval-mode yolo` for code stages); use Gemini's native subagent/remote-subagent mode when configured.
+- **Antigravity (`agy`):** built-in `antigravity` provider (`agy -p --output-format json`, `--dangerously-skip-permissions` for code stages); Antigravity IDE/App/CLI also connects via `mcp-stdio-bridge.mjs` in `~/.gemini/config/mcp_config.json` (configured automatically by `holding update`).
 
 Agents Holding collects the parent result for checkpointing, Jira comments,
 and QC routing. Child-agent context and activity remain managed by the
@@ -23,7 +23,7 @@ provider's own agent/thread UI.
 
 | Kind | What it is | Where it comes from |
 | --- | --- | --- |
-| Built-in | `grok`, `claude`, `codex`: the native coding CLIs | `scripts/providers/*.mjs` |
+| Built-in | `grok`, `claude`, `codex`, `gemini`, `antigravity`: the native coding CLIs | `scripts/providers/*.mjs` |
 | `openai-compatible` | Any `/v1/chat/completions` endpoint, such as DeepSeek, Kimi/Moonshot, OpenRouter, Ollama, LM Studio or vLLM | config only |
 | Custom | Your own module | `~/.config/agents-holding/providers/<name>.mjs` |
 

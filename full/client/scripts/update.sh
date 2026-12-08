@@ -306,7 +306,10 @@ for co in $(ls "$HOME/.config/agents-holding/state" 2>/dev/null); do
   done
 done
 echo "   (configs are also regenerated on every launch)"
-echo "4/5 slash commands"; bash "$here/sync-commands.sh" 2>&1 | tail -1 | sed 's/^/   /'
+echo "4/5 slash commands & agent clients"; bash "$here/sync-commands.sh" 2>&1 | tail -1 | sed 's/^/   /'
+if [ -f "$here/sync-agent-clients.mjs" ] && command -v node >/dev/null 2>&1; then
+  node "$here/sync-agent-clients.mjs" 2>&1 | sed 's/^/   /' || true
+fi
 echo "   syncing local Jira mappings from server"; node "$here/projects.mjs" sync 2>&1 | sed 's/^/   /' || echo "   project mapping sync skipped (offline?)"
 echo "5/5 Jira Listener"
 lbl=com.agentsholding.jira-listener
