@@ -10,7 +10,8 @@ Mọi lệnh bạn dùng được với key của mình. Trong chat gõ `/holdin
 |---|---|---|
 | `holding help [group\|command]` | Mọi lệnh key của bạn dùng được | `holding help staff` |
 | `holding setup sync [--claude]` | Cài lệnh / vào agent | `holding setup sync` |
-| `holding doctor [--server]` | Kiểm tra từng bước cài đặt | `holding doctor` |
+| `holding doctor [--server]` | Kiểm tra máy hiện tại; `--server` tóm tắt license ở mọi nơi, thêm `--company <slug>` để xem checklist đầy đủ | `holding doctor --server --company acme` |
+| `holding scope` | Xem lệnh nào cần company, chạy xuyên company hoặc chạy cục bộ | `holding scope` |
 | `holding status` | Trạng thái cài đặt và thông báo | `holding status` |
 
 ## Key bản quyền

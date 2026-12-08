@@ -95,6 +95,7 @@ case "$noun" in
   atlassian) case "$verb" in connect) exec node "$here/attach.mjs" atlassian-connect "$@" ;; status) exec node "$here/attach.mjs" atlassian-status "$@" ;; logout) if [ "${1:-}" = --account ]; then shift; exec node "$here/jira-account.mjs" logout "$1"; else exec node "$here/attach.mjs" atlassian-logout "$@"; fi ;; *) usage ;; esac ;;
   confluence) case "$verb" in page) exec node "$here/attach.mjs" confluence-page "$@" ;; *) usage ;; esac ;;
   help|document|docs) exec node "$here/help.mjs" ${verb:+"$verb"} "$@" ;;
+  scope) srv "$@" ;;
   -h|--help) echo "Run: holding help   (commands available for your key; holding help <group|command> for details)"; exec node "$here/help.mjs" ;;
   staff) case "$verb" in
     ""|list) set +e; out="$(bash "$here/ah-cli.sh" staff list "$@")"; rc=$?; printf '%s\n' "$out" | node "$here/staffs-local.mjs" "${AH_COMPANY:-}" "$@"; exit $rc ;;
@@ -207,8 +208,8 @@ case "$noun" in
   feedback) srv "$@" ;;
   owner) case "$verb" in recovery-code|recover) srv "$@" ;; *) usage ;; esac ;;
   billing) case "$verb" in ""|usage|vi|en) srv "$@" ;; *) bash "$here/ah-cli.sh" billing "$verb" "$@"; exit $? ;; esac ;;
-  status) case " $verb $* " in *" --server "*) exec bash "$here/ah-cli.sh" status ;; esac; exec node "$here/status.mjs" status ${verb:+"$verb"} "$@" ;;
-  doctor) case " $verb $* " in *" --server "*) exec bash "$here/ah-cli.sh" doctor ;; esac; exec bash "$here/doctor.sh" ${verb:+"$verb"} "$@" ;;
+  status) case " $verb $* " in *" --server "*) exec bash "$here/ah-cli.sh" status "$@" ;; esac; exec node "$here/status.mjs" status ${verb:+"$verb"} "$@" ;;
+  doctor) case " $verb $* " in *" --server "*) exec bash "$here/ah-cli.sh" doctor "$@" ;; esac; exec bash "$here/doctor.sh" ${verb:+"$verb"} "$@" ;;
   notify) case "$verb" in send|list|group) srv "$@" ;; *) exec node "$here/status.mjs" notify ${verb:+"$verb"} "$@" ;; esac ;;
   report) srv "$@" ;;  # report hub: server decides which types/keys the caller may see
   setup) case "$verb" in sync) exec bash "$here/sync-commands.sh" "$@" ;; open) exec bash "$here/open-setup.sh" "$@" ;; *) usage ;; esac ;;
