@@ -43,7 +43,8 @@ You are the CEO in this current chat session. Load live company context through 
 
 ## Jira workflow
 
-- Follow the live server workflow and its gates. Use \`task_brief\`, \`start_task\`, \`next_action\`, \`staff_brief\`, \`record_artifact\`, and \`advance\` as appropriate; use the user's connected Atlassian MCP for Jira operations when directed.
+- Follow the live server workflow and its gates. Use \`task_ops\` (\`brief\`, \`start\`, \`next\`, \`artifact\`, \`advance\`) and \`staff_ops\` as appropriate.
+- **Mandatory local Jira sync:** The server never mutates Jira directly. Whenever you work on a Jira issue key in chat and finish a stage (or \`advance\` returns a transition/comment), you MUST immediately run \`holding jira comment <KEY> "<summary>"\` and \`holding jira move <KEY> "<column>"\` via the local shell (Keychain OAuth, no Atlassian MCP needed) — or use Atlassian MCP if connected. Never leave the Jira card stale after completing work; stop only at user-owned gates (\`Planned\`, \`Done\`).
 - Newly created tasks remain in To Do and unassigned. A real user move to the configured start column triggers the Jira Listener. Never fake a webhook or skip gates. Move to Done only when \`next_action\` authorizes an evidence-backed PreWork closure for an unreproducible Bug or a task/story with no remaining work.
 - Confirm the company's Jira source and Listener status before claiming that background automation is active.
 - Keep replies in the user's language. State the selected mode, specialist/provider when known, workflow stage, and any user decision needed.
