@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, hashlib, json, os, pty, select, secrets, shlex, socket, sys, time, re
+import argparse, hashlib, json, os, pty, select, secrets, shlex, shutil, socket, subprocess, sys, threading, time, re, urllib.request
 from pathlib import Path
 
 ANSI_RE = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))')
@@ -90,6 +90,7 @@ def main():
     a = ap.parse_args()
     repo = os.path.realpath(a.repo); state = Path(a.state); state.parent.mkdir(parents=True, exist_ok=True)
     logs_dir = state.parent / 'logs'; logs_dir.mkdir(parents=True, exist_ok=True, mode=0o700); os.chmod(logs_dir, 0o700)
+    jobs_dir = state.parent / 'jobs'; jobs_dir.mkdir(parents=True, exist_ok=True, mode=0o700); os.chmod(jobs_dir, 0o700)
     # macOS AF_UNIX paths are short; keep the authenticated socket in /tmp and
     # retain its exact path in the 0600 state record.
     sid = 'term-' + secrets.token_hex(12); sock = Path('/tmp') / ('ah-pty-' + secrets.token_hex(10) + '.sock')
@@ -122,6 +123,47 @@ def main():
     clients = []; jobs = {}; active_job = None
     last_heartbeat = time.monotonic()
 
+    def _deliver_wakeup(event, callback, tail_text):
+        """Best-effort, non-blocking wake-up delivery after an async/callback PTY job finishes."""
+        try:
+            wake_file = state.parent / 'wakeups.jsonl'
+            with open(wake_file, 'a', encoding='utf-8') as wf:
+                wf.write(json.dumps({**event, 'tail': tail_text[-2000:], 'callback': callback}) + '\n')
+            os.chmod(wake_file, 0o600)
+        except Exception:
+            pass
+        summary = f"[PTY {event['status']} exit={event['exit_code']}] {event['command'][:120]}"
+        if callback.get('notify', True) and shutil.which('osascript'):
+            try:
+                title = f"Agents Holding PTY ({event.get('company') or 'terminal'})"
+                body = f"exit {event['exit_code']}: {event['command'][:100]}"
+                script = f'display notification {json.dumps(body)} with title {json.dumps(title)}'
+                subprocess.Popen(['osascript', '-e', script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass
+        wh = str(callback.get('webhook_url') or '').strip()
+        if wh.startswith('http://127.0.0.1') or wh.startswith('http://localhost'):
+            try:
+                req_obj = urllib.request.Request(
+                    wh,
+                    data=json.dumps({**event, 'tail': tail_text[-4000:]}).encode('utf-8'),
+                    headers={'Content-Type': 'application/json'},
+                    method='POST',
+                )
+                urllib.request.urlopen(req_obj, timeout=5).read()
+            except Exception:
+                pass
+        conv_id = str(callback.get('conversation_id') or '').strip()
+        if conv_id and shutil.which('agy'):
+            try:
+                msg = f"{summary}\njob_id={event['job_id']} repo={event['repo']} log={event['transcript_path']}\n\nTail:\n{tail_text[-1500:]}"
+                subprocess.Popen(
+                    ['agy', 'chat', '--resume', conv_id, '-p', msg],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                pass
+
     def finish_job(job_id, exit_code, status='completed'):
         nonlocal active_job
         job = jobs.get(job_id)
@@ -135,16 +177,30 @@ def main():
         if job.get('compact_output'):
             job['renderer'].finish()
         event = {'event': 'completion', 'session_id': sid, 'job_id': job_id, 'status': status,
+                 'company': meta.get('company'),
                  'command': job['command'], 'cwd': repo, 'repo': repo, 'exit_code': exit_code,
                  'transcript_path': str(log_path),
                  'transcript_sha256': hashlib.sha256(transcript.encode()).hexdigest(),
                  'started_at': job['started_at'], 'completed_at': completed_at}
-        try: job['client'].sendall((json.dumps(event) + '\n').encode())
-        except OSError: pass
-        # Job metadata is returned over the dispatch socket and stored in the
-        # private log/state; it must not be injected into the interactive PTY.
-        try: job['client'].close()
-        except OSError: pass
+        job_record = {**event, 'async': bool(job.get('async')), 'tail': transcript[-4000:]}
+        try:
+            jf = jobs_dir / f'{job_id}.json'
+            jf.write_text(json.dumps(job_record))
+            os.chmod(jf, 0o600)
+        except OSError:
+            pass
+        if job.get('client') is not None:
+            try: job['client'].sendall((json.dumps(event) + '\n').encode())
+            except OSError: pass
+            try: job['client'].close()
+            except OSError: pass
+        cb = job.get('callback')
+        if job.get('async') or (isinstance(cb, dict) and cb):
+            threading.Thread(
+                target=_deliver_wakeup,
+                args=(event, cb if isinstance(cb, dict) else {}, transcript),
+                daemon=True,
+            ).start()
         wrapper = job.get('wrapper_path')
         if wrapper:
             try: Path(wrapper).unlink()
@@ -188,8 +244,9 @@ def main():
                     except OSError: clients.remove(c); c.close()
                 if active_job:
                     jobs[active_job]['buf'] += data
-                    try: jobs[active_job]['client'].sendall(data)
-                    except OSError: pass
+                    if jobs[active_job].get('client') is not None:
+                        try: jobs[active_job]['client'].sendall(data)
+                        except OSError: pass
             if sys.stdin in ready:
                 data = os.read(sys.stdin.fileno(), 4096)
                 if not data: break
@@ -223,10 +280,28 @@ def main():
                     if meta['allowlist'] and not any(command.strip().startswith(x) for x in meta['allowlist']):
                         c.sendall(b'{"ok":false,"error":"command is not on terminal allowlist"}\n'); c.close(); continue
                     job_id = 'job-' + secrets.token_hex(10); marker = '__AH_DONE_' + secrets.token_hex(8) + '__'
+                    is_async = bool(req.get('async'))
+                    callback = req.get('callback') if isinstance(req.get('callback'), dict) else None
                     compact_output = bool(re.search(r'(?:\bmpm\s+test\b|\brun_tests?\.sh\b|\bxcodebuild\b.*\btest\b|(?:^|\s)(?:gradle|gradlew)\b.*\btest\b)', command))
-                    jobs[job_id] = {'marker': marker.encode(), 'client': c, 'command': command, 'started_at': time.time(), 'buf': b'',
+                    jobs[job_id] = {'marker': marker.encode(), 'client': None if is_async else c, 'command': command, 'started_at': time.time(), 'buf': b'',
+                                    'async': is_async, 'callback': callback,
                                     'compact_output': compact_output, 'renderer': CompactTestOutput() if compact_output else None}
-                    active_job = job_id; meta['active_job'] = {'job_id': job_id, 'command': command, 'started_at': jobs[job_id]['started_at']}; state.write_text(json.dumps(meta)); c.setblocking(False)
+                    active_job = job_id; meta['active_job'] = {'job_id': job_id, 'command': command, 'started_at': jobs[job_id]['started_at'], 'async': is_async}; state.write_text(json.dumps(meta))
+                    try:
+                        jf = jobs_dir / f'{job_id}.json'
+                        jf.write_text(json.dumps({'job_id': job_id, 'session_id': sid, 'company': meta.get('company'), 'repo': repo, 'command': command, 'status': 'running', 'async': is_async, 'started_at': jobs[job_id]['started_at']}))
+                        os.chmod(jf, 0o600)
+                    except OSError:
+                        pass
+                    if is_async:
+                        try:
+                            c.sendall((json.dumps({'event': 'accepted', 'ok': True, 'session_id': sid, 'job_id': job_id, 'status': 'running', 'command': command, 'repo': repo}) + '\n').encode())
+                        except OSError:
+                            pass
+                        try: c.close()
+                        except OSError: pass
+                    else:
+                        c.setblocking(False)
                     started_iso = time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(jobs[job_id]['started_at']))
                     jobs[job_id]['started_at_iso'] = started_iso
                     print(f"[terminal] started_at={started_iso} job_id={job_id} command={command!r} cwd={repo}", flush=True)
@@ -269,7 +344,10 @@ def main():
         try: os.kill(pid, 15)
         except OSError: pass
         for c in clients: c.close()
-        for job in jobs.values(): job['client'].close()
+        for job in jobs.values():
+            if job.get('client') is not None:
+                try: job['client'].close()
+                except OSError: pass
         srv.close()
         try: sock.unlink()
         except FileNotFoundError: pass
