@@ -36,6 +36,11 @@ You are the CEO in this current chat session. Load live company context through 
 - Inspect bindings with \`holding staff list\` and \`holding provider list\`; configure them with \`holding staff set <role> <provider> [model] [effort]\`. The CEO is always this chat and has no provider binding.
 - If the local runner is unavailable, continue with MCP context in this chat and be explicit that no external staff CLI was launched.
 
+## Fast Path vs Full Jira Workflow
+
+- **Fast Path (1–2 steps, low ceremony):** For quick bug fixes, small refactors, code questions, single-file edits, or local checks with no Jira issue key referenced (or when the user asks to do it fast), skip creating a Jira ticket and skip \`task_brief\`/\`next_action\`/\`record_artifact\`/\`advance\` loops. Load minimal context with \`ceo\`, execute directly in this chat or registered PTY terminal, and report concisely.
+- **Full Jira Workflow:** Use when a Jira issue key is referenced, when the user runs \`/task add\` or \`/task split\`, or for multi-step feature/team work requiring Planned → Pre Coding → Coding → QC → In Review gates.
+
 ## Jira workflow
 
 - Follow the live server workflow and its gates. Use \`task_brief\`, \`start_task\`, \`next_action\`, \`staff_brief\`, \`record_artifact\`, and \`advance\` as appropriate; use the user's connected Atlassian MCP for Jira operations when directed.
@@ -45,11 +50,29 @@ You are the CEO in this current chat session. Load live company context through 
 
 ## Registered PTY terminal
 
-- When a company repo has a user-registered terminal (\`holding terminal register\`), prefer the \`agents-holding-terminal\` MCP tools (\`terminal_status\` to discover live sessions, \`dispatch_terminal\` to execute build/test/shell commands inside that exact company/repo PTY) instead of guessing or running in an unregistered shell.
+- When a company repo has a user-registered terminal (\`holding terminal register\`), prefer the \`agents-holding-terminal\` MCP tools (\`terminal_status\` to discover live sessions, \`dispatch_terminal\` to execute build/test/shell commands inside that exact company/repo PTY, and \`terminal_job_status\` to inspect async jobs) instead of guessing or running in an unregistered shell.
+- For long-running builds/tests, pass \`async: true\` (and optional \`callback: { conversation_id, notify: true }\`) to \`dispatch_terminal\` so the chat turn can finish immediately while the PTY notifies/wakes up on completion.
 
 ## Deterministic local commands
 
 - For zero-token local commands (status, staff list, key show, billing, jira list, update), prefer running \`holding <noun> <verb>\` directly in the shell when \`holding\` is on PATH, or call the \`agents-holding\` MCP \`cli\` tool otherwise.
+${SKILL_MARKER}
+`;
+
+export const CEO_SLASH_SKILL = UNIVERSAL_CEO_SKILL.replace(/^name:\s*agents-holding-ceo$/m, "name: ceo");
+
+export const HOLDING_SLASH_SKILL = `---
+name: holding
+description: Run agents-holding commands (/holding <noun> <verb>) directly via local holding CLI (zero-token) or the agents-holding MCP cli tool.
+---
+
+# /holding command
+
+This is a deterministic command, not a free-form chat prompt. Do NOT explore the repo or read unrelated files first.
+
+1. If the local \`holding\` CLI is on PATH, run \`holding <args>\` directly in the shell (zero-token) and print its output VERBATIM.
+2. Otherwise, call the \`agents-holding\` MCP \`cli\` tool with \`command\` = first word (default \`help\`) and \`args\` = the rest, then print its text VERBATIM.
+3. Global commands (\`update\`, \`status\`, \`doctor\`, \`key\`, \`credit\`, \`billing\`, \`company list\`, \`provider list\`, \`help\`) do not require a company repo; company-scoped commands read \`.agents/company.json\` when present.
 ${SKILL_MARKER}
 `;
 
@@ -158,6 +181,8 @@ export function syncAgentClients({
       results.antigravity.push(mergeMcpServerConfig(t, serverEntry, "agents-holding"));
       results.antigravity.push(mergeMcpServerConfig(t, terminalEntry, "agents-holding-terminal"));
     }
+    results.skills.push(writeSkillIfManaged(join(home, ".gemini", "config", "skills", "ceo", "SKILL.md"), CEO_SLASH_SKILL));
+    results.skills.push(writeSkillIfManaged(join(home, ".gemini", "config", "skills", "holding", "SKILL.md"), HOLDING_SLASH_SKILL));
     results.skills.push(writeSkillIfManaged(join(home, ".gemini", "config", "skills", "agents-holding-ceo", "SKILL.md")));
   }
 

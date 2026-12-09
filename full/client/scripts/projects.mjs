@@ -20,15 +20,58 @@ const die = (m) => { console.error("error: " + m); process.exit(2); };
 const jiraCfg = (() => { try { return JSON.parse(readFileSync(join(home, ".config/agents-holding/jira.json"), "utf8")); } catch { return null; } })();
 const reg = () => R.load(home) ?? R.empty();
 
-async function validate(site, key) {
+const normSite = (s) => {
+  if (!s) return undefined;
+  const trimmed = String(s).trim().replace(/\/+$/, "");
+  if (!trimmed) return undefined;
+  return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+};
+
+async function validate(site, key, explicitSite = false) {
   const { atlassian } = await import("./attach.mjs");
-  let A;
-  try { A = await atlassian(home); }
-  catch (e) { return `skipped (${e.message})`; }
-  const base = A.jira || `${site.replace(/\/$/, "")}/rest/api/3`;
-  const r = await fetch(`${base}/project/${encodeURIComponent(key)}`, { headers: { Authorization: A.auth(), Accept: "application/json" } });
-  if (!r.ok) die(`Jira project ${key} not found on ${A.site || site} (HTTP ${r.status})`);
-  const j = await r.json(); return `ok (${j.name})`;
+  const trySite = async (targetSite) => {
+    const A = await atlassian(home, targetSite ? { site: targetSite } : {});
+    const base = A.jira || `${(targetSite || A.site || "").replace(/\/$/, "")}/rest/api/3`;
+    const r = await fetch(`${base}/project/${encodeURIComponent(key)}`, {
+      headers: { Authorization: A.auth(), Accept: "application/json" },
+    });
+    return { r, A, resolvedSite: normSite(A.site || targetSite) };
+  };
+  let first;
+  try {
+    first = await trySite(site);
+  } catch (e) {
+    return { label: `skipped (${e.message})`, site };
+  }
+  if (first.r.ok) {
+    const j = await first.r.json();
+    return { label: `ok (${j.name})`, site: first.resolvedSite || site };
+  }
+  // If --site was not explicitly forced and the default site returned 404,
+  // probe other accessible sites in the same Atlassian OAuth account pool.
+  if (!explicitSite && first.r.status === 404) {
+    let resources = Array.isArray(jiraCfg?.resources) ? jiraCfg.resources : [];
+    if (!resources.length) {
+      try {
+        const freshCfg = JSON.parse(readFileSync(join(home, ".config/agents-holding/jira.json"), "utf8"));
+        resources = Array.isArray(freshCfg?.resources) ? freshCfg.resources : [];
+      } catch {}
+    }
+    const tried = new Set([normSite(first.resolvedSite || site)]);
+    for (const res of resources) {
+      const candidate = normSite(res?.url);
+      if (!candidate || tried.has(candidate)) continue;
+      tried.add(candidate);
+      try {
+        const probe = await trySite(candidate);
+        if (probe.r.ok) {
+          const j = await probe.r.json();
+          return { label: `ok (${j.name}) [auto-selected ${candidate}]`, site: probe.resolvedSite || candidate };
+        }
+      } catch {}
+    }
+  }
+  die(`Jira project ${key} not found on ${first.resolvedSite || site} (HTTP ${first.r.status}). Pass --site https://<your-site>.atlassian.net if the project lives on another site.`);
 }
 
 async function main() {
@@ -55,18 +98,22 @@ if (cmd === "sync") {
     } catch (e) { die(`could not resolve Jira project from server: ${e.message}`); }
   }
   if (!keys.length) die("server has no Jira project mapping for this company (or pass --jira-project KEY)");
-  let site = opt("--site", jiraCfg?.site);
+  const explicitSite = Boolean(opt("--site"));
+  let site = normSite(opt("--site")) || normSite(jiraCfg?.site);
   if (!site) {
-    try { const A = await (await import("./attach.mjs")).atlassianToken(home); site = A?.site; } catch {}
+    try { const A = await (await import("./attach.mjs")).atlassianToken(home); site = normSite(A?.site); } catch {}
   }
   if (!site) die("pass --site https://<you>.atlassian.net (or: holding jira connect)");
   const ap = opt("--auto-pr"); const settings = { ...(ap && { auto_pr: ap === "on" ? true : ap === "off" ? false : null }), ...(opt("--agent") && { agent: opt("--agent") }), ...(opt("--workflow") && { workflow: opt("--workflow") }) };
   const r = reg();
   for (const k of keys) {
-    const v = args.includes("--no-validate") ? "not validated" : await validate(site, k.toUpperCase());
-    const p = R.addBoard(r, { path: repo, name: opt("--name"), site, project_key: k, company, settings });
-    const others = R.candidates(r, { company, issue: `${k.toUpperCase()}-1`, site }).filter((x) => x !== p).map((x) => x.name);
-    console.log(`added ${k.toUpperCase()} (${site}, company ${company}) -> ${p.name} ${p.path}  Jira: ${v}${others.length ? `\n  note: ${k.toUpperCase()} also feeds ${others.join(", ")}; tasks need a label repo:<name> (or component) to pick the repo(s)` : ""}`);
+    const val = args.includes("--no-validate")
+      ? { label: "not validated", site }
+      : await validate(site, k.toUpperCase(), explicitSite);
+    const boardSite = val.site || site;
+    const p = R.addBoard(r, { path: repo, name: opt("--name"), site: boardSite, project_key: k, company, settings });
+    const others = R.candidates(r, { company, issue: `${k.toUpperCase()}-1`, site: boardSite }).filter((x) => x !== p).map((x) => x.name);
+    console.log(`added ${k.toUpperCase()} (${boardSite}, company ${company}) -> ${p.name} ${p.path}  Jira: ${val.label}${others.length ? `\n  note: ${k.toUpperCase()} also feeds ${others.join(", ")}; tasks need a label repo:<name> (or component) to pick the repo(s)` : ""}`);
   }
   R.save(home, r); console.log("restart the listener to pick it up: holding listener start");
 } else if (cmd === "remove") {

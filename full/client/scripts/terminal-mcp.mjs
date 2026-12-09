@@ -135,7 +135,7 @@ export function probePty(session, timeoutMs = 2000) {
   });
 }
 
-function dispatchToSocket(session, command, repoReal, timeoutMs) {
+function dispatchToSocket(session, command, repoReal, timeoutMs, { isAsync = false, callback = null } = {}) {
   return new Promise((resolveResult) => {
     const socket = createConnection(session.socket);
     let connected = false;
@@ -155,7 +155,10 @@ function dispatchToSocket(session, command, repoReal, timeoutMs) {
     );
     socket.on("connect", () => {
       connected = true;
-      socket.write(JSON.stringify({ op: "dispatch", token: session.token, command }) + "\n");
+      const payload = { op: "dispatch", token: session.token, command };
+      if (isAsync) payload.async = true;
+      if (callback && typeof callback === "object") payload.callback = callback;
+      socket.write(JSON.stringify(payload) + "\n");
     });
     socket.on("data", (chunk) => {
       const text = chunk.toString("utf8");
@@ -167,6 +170,15 @@ function dispatchToSocket(session, command, repoReal, timeoutMs) {
         pending = pending.slice(end + 1);
         let event;
         try { event = JSON.parse(line); } catch { continue; }
+        if (event.event === "accepted" && isAsync) {
+          return finish({
+            ok: true,
+            status: "running",
+            async: true,
+            job_id: event.job_id,
+            message: "Dispatched asynchronously in registered PTY. Completion will be written to job store and delivered via wake-up callback.",
+          });
+        }
         if (event.event === "completion") {
           if (
             event.session_id !== session.session_id ||
@@ -262,8 +274,29 @@ export const TOOLS = [
         session_id: { type: "string", description: "Optional specific registered terminal session_id to target" },
         issue_key: { type: "string", maxLength: 64 },
         stage: { type: "string", maxLength: 64 },
+        async: { type: "boolean", description: "If true, return immediately with job_id while command runs in PTY; completion fires wake-up callback and is stored for terminal_job_status." },
+        callback: {
+          type: "object",
+          description: "Optional wake-up callback config for async jobs",
+          properties: {
+            conversation_id: { type: "string", description: "Antigravity conversation ID to resume via agy CLI on completion" },
+            notify: { type: "boolean", description: "Show macOS notification on completion (default true)" },
+            webhook_url: { type: "string", description: "Optional localhost webhook URL to POST completion JSON" },
+          },
+        },
       },
       required: ["command"],
+    },
+  },
+  {
+    name: "terminal_job_status",
+    description:
+      "Check status, exit_code, transcript path, and tail output of an async or completed PTY job by job_id (or list the most recent jobs).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: { type: "string", description: "Specific job_id returned by dispatch_terminal (omit to list recent jobs)" },
+      },
     },
   },
 ];
@@ -392,9 +425,11 @@ export function createTerminalServer({ home = homedir(), env = process.env, writ
       throw new Error(`${reason} (correlation ${correlationId})`);
     }
 
+    const isAsync = args.async === true;
+    const callback = args.callback && typeof args.callback === "object" ? args.callback : null;
     const attempts = [];
     for (const session of candidates) {
-      const result = await dispatchToSocket(session, command, repoReal, timeoutMs);
+      const result = await dispatchToSocket(session, command, repoReal, timeoutMs, { isAsync, callback });
       if (result.ok) {
         auditDispatch(home, {
           company,
@@ -439,6 +474,26 @@ export function createTerminalServer({ home = homedir(), env = process.env, writ
     throw new Error(`all ${attempts.length} eligible terminal session(s) failed: ${attempts.join("; ")} (correlation ${correlationId})`);
   }
 
+  function handleJobStatus(args = {}) {
+    const jobsDir = join(home, ".config/agents-holding/terminal-sessions/jobs");
+    const jobId = args.job_id ? String(args.job_id).trim() : null;
+    if (jobId) {
+      const file = join(jobsDir, `${jobId}.json`);
+      if (!existsSync(file)) throw new Error(`terminal job not found: ${jobId}`);
+      return JSON.parse(readFileSync(file, "utf8"));
+    }
+    if (!existsSync(jobsDir)) return { jobs: [] };
+    const list = readdirSync(jobsDir)
+      .filter((f) => f.endsWith(".json"))
+      .map((f) => {
+        try { return JSON.parse(readFileSync(join(jobsDir, f), "utf8")); } catch { return null; }
+      })
+      .filter(Boolean)
+      .sort((a, b) => (b.started_at ?? 0) - (a.started_at ?? 0))
+      .slice(0, 10);
+    return { jobs: list };
+  }
+
   async function handleMessage(msg) {
     const id = msg?.id;
     const method = msg?.method;
@@ -466,6 +521,7 @@ export function createTerminalServer({ home = homedir(), env = process.env, writ
         let data;
         if (name === "terminal_status") data = await handleTerminalStatus(args);
         else if (name === "dispatch_terminal") data = await handleDispatchTerminal(args);
+        else if (name === "terminal_job_status") data = handleJobStatus(args);
         else return { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${name}` } };
         return {
           jsonrpc: "2.0",
