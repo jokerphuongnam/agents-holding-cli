@@ -20,8 +20,8 @@ security() {
 # <<< ah_kc_guard
 MCP_URL="${AH_MCP_URL:-https://mznrffnvmhmiudvfuquk.supabase.co/functions/v1/mcp}"
 cmd="${1:?usage: holding <noun> <verb> [args]}"; shift || true
-CO="${AH_COMPANY:-}"; A=()
-while [ $# -gt 0 ]; do case "$1" in --company) CO="$2"; shift;; *) A+=("$1");; esac; shift; done
+CO="${AH_COMPANY:-}"; EXPLICIT_CO=""; A=()
+while [ $# -gt 0 ]; do case "$1" in --company) CO="$2"; EXPLICIT_CO="$2"; shift;; *) A+=("$1");; esac; shift; done
 kc() { security find-generic-password -s "$1" -a "$USER" -w 2>/dev/null; }
 V="${A[0]:-}"; X="${A[1]:-}"; OWNCMD=""
 [ "$cmd" = key ] && case "$V" in list|add|remove|set|label|reset-device|rotate|merge|unmerge) OWNCMD=1;; renew|show) [ -n "$X" ] && OWNCMD=1;; esac
@@ -102,7 +102,19 @@ case "$OWNCMD" in 1) if [ "${AH_OWNER_RECOVERY:-0}" = 1 ]; then KEY="${AGENTS_HO
 [ -n "$KEY" ] || { echo "no $([ -n "$OWN" ] && echo owner || echo license) key in the Keychain: run connect.sh first" >&2; exit 1; }
 DEV="${AGENTS_HOLDING_DEVICE:-$(kc agents-holding-device || true)}"
 SK=""; case " ${A[*]:-} " in *" --custom "*) [ -n "$OWNCMD" ] && { SK="${AH_CUSTOM_KEY:-}"; [ -n "$SK" ] || { read -r -s -p "Custom key string (hidden): " SK; echo; }; } ;; esac
-if [ -z "$CO" ]; then
+ah_is_global_cmd() {
+  case "${1:-}" in
+    key|credit|whoami|billing|usage|help|client|owner|team|enterprise|feedback|security|update|upgrade) return 0 ;;
+    company)
+      case "${2:-}" in ""|list|count|overview|health|create|use|migrate|rename|pause|resume|archive|delete|move|link|unlink) return 0 ;; esac ;;
+    process) [ "${2:-}" = library ] && return 0 ;;
+    skill) case "${2:-}" in browse|review|variants|library) return 0 ;; esac ;;
+  esac
+  return 1
+}
+if [ -z "$EXPLICIT_CO" ] && { [ "${AH_NO_COMPANY:-0}" = 1 ] || ah_is_global_cmd "$cmd" "$V"; }; then
+  CO=""
+elif [ -z "$CO" ]; then
   ACT=""; [ -f "$HOME/.config/agents-holding/active" ] && ACT="$(tr -d '\n' < "$HOME/.config/agents-holding/active")"
   d="$PWD"; while [ "$d" != "/" ]; do
     # A repo registry maps the generated local folder name to the canonical

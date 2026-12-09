@@ -209,6 +209,33 @@ if [ "${1:-}" = "--check" ]; then
   [ "$pick" = 0 ] && exec bash "$here/update.sh" --yes; exit 0
 fi
 
+ah_is_company_repo() {
+  local target="$1" registry="$HOME/.config/agents-holding/projects.json"
+  [ -d "$target" ] || return 1
+  [ -f "$target/.agents/company.json" ] && return 0
+  [ -f "$registry" ] || return 1
+  if command -v node >/dev/null 2>&1; then
+    node - "$registry" "$target" <<'NODE' >/dev/null 2>&1
+const fs = require("fs"), path = require("path");
+const [regFile, repo] = process.argv.slice(2);
+const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+const reg = JSON.parse(fs.readFileSync(regFile, "utf8"));
+const want = real(repo);
+const ok = (reg.projects || []).some((p) => p.path && real(p.path) === want && (p.boards || []).some((b) => b.company));
+process.exit(ok ? 0 : 1);
+NODE
+    return $?
+  fi
+  return 1
+}
+ah_canon_path() {
+  if command -v node >/dev/null 2>&1; then
+    node -e 'const fs=require("fs"),p=require("path");try{process.stdout.write(fs.realpathSync(process.argv[1]))}catch{process.stdout.write(p.resolve(process.argv[1]))}' "$1" 2>/dev/null || echo "$1"
+  else
+    (cd "$1" 2>/dev/null && pwd -P) || echo "$1"
+  fi
+}
+
 before_raw="$(ver_raw)"; before="$(ver)"
 listener_state="$(mktemp "${TMPDIR:-/tmp}/ah-listeners.XXXXXX")"
 listener_was_active=0
@@ -227,8 +254,20 @@ if command -v launchctl >/dev/null 2>&1; then
       [ -n "$pid" ] && listener_pids="$listener_pids $pid"
     fi
     [ -f "$HOME/Library/LaunchAgents/$lbl.plist" ] && auto=1
+    if ! ah_is_company_repo "$repo"; then
+      echo "   skipping stale non-company listener plist ($lbl -> $repo)"
+      launchctl bootout "$domain/$lbl" >/dev/null 2>&1 || true
+      rm -f "$plist" "$HOME/Library/LaunchAgents/$lbl.plist"
+      continue
+    fi
     if [ "$active" = 1 ] || [ "$auto" = 1 ]; then
-      printf '%s|%s\n' "$repo" "$auto" >> "$listener_state"
+      canon="$(ah_canon_path "$repo")"
+      if ! grep -qF "$canon|" "$listener_state" 2>/dev/null; then
+        printf '%s|%s\n' "$canon" "$auto" >> "$listener_state"
+      elif [ "$auto" = 1 ]; then
+        tmp_ls="$(mktemp "${TMPDIR:-/tmp}/ah-listeners.XXXXXX")"
+        awk -F'|' -v c="$canon" 'BEGIN{OFS="|"} $1==c{$2=1} {print}' "$listener_state" > "$tmp_ls" && mv "$tmp_ls" "$listener_state"
+      fi
       listener_was_active=1
       launchctl bootout "$domain/$lbl" >/dev/null 2>&1 || true
     fi
@@ -267,6 +306,10 @@ restore_listener() {
   echo "   restoring scoped Jira Listeners after update" >&2
   while IFS='|' read -r repo auto; do
     [ -n "$repo" ] || continue
+    if ! ah_is_company_repo "$repo"; then
+      echo "   skipping non-company repo $repo" >&2
+      continue
+    fi
     if ! bash "$script" start --repo "$repo" >/dev/null 2>&1; then
       echo "ERROR: holding update could not restore listener for $repo" >&2
       return 1

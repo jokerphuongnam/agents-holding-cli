@@ -44,6 +44,7 @@ jobs:
           node tests/terminal_runtime_test.mjs
           node full/client/scripts/jira_columns_test.mjs
           node full/client/scripts/gemini_antigravity_test.mjs
+          node full/client/scripts/cli_scope_test.mjs
           node full/client/scripts/presets_test.mjs
           node tests/access_exception_test.mjs
           node tests/internal_policy_access_test.mjs
