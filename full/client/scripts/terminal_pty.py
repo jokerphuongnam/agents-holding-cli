@@ -1,8 +1,213 @@
 #!/usr/bin/env python3
-import argparse, hashlib, json, os, pty, select, secrets, shlex, shutil, socket, subprocess, sys, threading, time, re, urllib.request
+import argparse, hashlib, json, lzma, os, pty, select, secrets, shlex, shutil, socket, struct, subprocess, sys, threading, time, re, urllib.request, zlib
 from pathlib import Path
 
 ANSI_RE = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))')
+LOG_MAGIC = b'AHLG\x01'
+CODEC_ZLIB = 1
+CODEC_LZMA = 2
+MAX_HEAD_BYTES = int(os.getenv('AH_PTY_LOG_HEAD_BYTES', str(256 * 1024)))
+MAX_TAIL_BYTES = int(os.getenv('AH_PTY_LOG_TAIL_BYTES', str(2 * 1024 * 1024)))
+MAX_COMPACT_BYTES = int(os.getenv('AH_PTY_LOG_MAX_BYTES', str(1024 * 1024)))
+LOG_TTL_SEC = int(float(os.getenv('AH_PTY_LOG_TTL_DAYS', '3')) * 86400)
+LOG_BUDGET_BYTES = int(float(os.getenv('AH_PTY_LOG_BUDGET_MB', '50')) * 1024 * 1024)
+PRUNE_INTERVAL_SEC = 1800
+
+
+class BoundedLogBuffer:
+    """Keep bounded head+tail in RAM and streaming sha256 so runaway output never OOMs or writes GBs."""
+    def __init__(self, max_head=MAX_HEAD_BYTES, max_tail=MAX_TAIL_BYTES):
+        self.max_head = max_head
+        self.max_tail = max_tail
+        self.head = bytearray()
+        self.tail = bytearray()
+        self.raw_bytes = 0
+        self.truncated = False
+        self.hasher = hashlib.sha256()
+
+    def append(self, data: bytes):
+        if not data:
+            return
+        self.raw_bytes += len(data)
+        self.hasher.update(data)
+        if not self.truncated and len(self.head) + len(data) <= self.max_head:
+            self.head.extend(data)
+            return
+        if not self.truncated:
+            rem = self.max_head - len(self.head)
+            if rem > 0:
+                self.head.extend(data[:rem])
+                data = data[rem:]
+            self.truncated = True
+        self.tail.extend(data)
+        if len(self.tail) > self.max_tail:
+            del self.tail[:-self.max_tail]
+
+    def sha256_hex(self) -> str:
+        return self.hasher.hexdigest()
+
+    def compact_text(self, max_bytes=MAX_COMPACT_BYTES) -> str:
+        if self.truncated:
+            omitted = max(0, self.raw_bytes - len(self.head) - len(self.tail))
+            sep = f"\n... [truncated {omitted} raw bytes] ...\n".encode()
+            raw = bytes(self.head) + sep + bytes(self.tail)
+        else:
+            raw = bytes(self.head)
+        text = ANSI_RE.sub('', raw.decode(errors='replace'))
+        # Collapse carriage-return progress overwrites (\r without \n) and consecutive duplicate lines
+        out_lines = []
+        prev = None
+        dup_count = 0
+        for raw_line in text.split('\n'):
+            if raw_line.endswith('\r'):
+                raw_line = raw_line[:-1]
+            if '\r' in raw_line:
+                parts = [p for p in raw_line.split('\r') if p]
+                line = parts[-1] if parts else ''
+            else:
+                line = raw_line
+            line = ''.join(ch for ch in line if ch == '\t' or ord(ch) >= 32).rstrip()
+            if line == prev:
+                dup_count += 1
+                continue
+            if dup_count > 0:
+                out_lines.append(f"... [repeated {dup_count}x]")
+                dup_count = 0
+            out_lines.append(line)
+            prev = line
+        if dup_count > 0:
+            out_lines.append(f"... [repeated {dup_count}x]")
+        compact = '\n'.join(out_lines)
+        encoded = compact.encode('utf-8')
+        if len(encoded) > max_bytes:
+            half = max_bytes // 2
+            compact = (
+                encoded[:half].decode('utf-8', errors='ignore')
+                + f"\n... [compact log capped at {max_bytes} bytes] ...\n"
+                + encoded[-half:].decode('utf-8', errors='ignore')
+            )
+        return compact
+
+
+def write_compact_bin_log(path: Path, text: str, meta: dict):
+    """Write a compact LZMA-compressed binary log (.ahlog.bin) with JSON header."""
+    payload_raw = text.encode('utf-8')
+    try:
+        compressed = lzma.compress(payload_raw, format=lzma.FORMAT_XZ, preset=6)
+        codec = CODEC_LZMA
+    except Exception:
+        compressed = zlib.compress(payload_raw, level=9)
+        codec = CODEC_ZLIB
+    meta_bytes = json.dumps(meta, separators=(',', ':')).encode('utf-8')
+    blob = LOG_MAGIC + bytes([codec]) + struct.pack('>I', len(meta_bytes)) + meta_bytes + compressed
+    path.write_bytes(blob)
+    os.chmod(path, 0o600)
+    return len(blob)
+
+
+def read_compact_bin_log(path: Path):
+    """Read a .ahlog.bin file and return (meta_dict, text)."""
+    blob = path.read_bytes()
+    if not blob.startswith(LOG_MAGIC):
+        return {}, blob.decode('utf-8', errors='replace')
+    codec = blob[5]
+    meta_len = struct.unpack('>I', blob[6:10])[0]
+    meta = json.loads(blob[10:10 + meta_len].decode('utf-8'))
+    comp = blob[10 + meta_len:]
+    raw = lzma.decompress(comp) if codec == CODEC_LZMA else zlib.decompress(comp)
+    return meta, raw.decode('utf-8', errors='replace')
+
+
+def prune_pty_storage(base_dir: Path, active_job_id=None):
+    """Delete expired/unused PTY logs, orphaned wrappers, stale sessions, and enforce disk budget."""
+    now = time.time()
+    removed = 0
+    freed = 0
+    logs_dir = base_dir / 'logs'
+    if logs_dir.is_dir():
+        kept = []
+        for entry in logs_dir.iterdir():
+            if not entry.is_file():
+                continue
+            name = entry.name
+            if active_job_id and active_job_id in name:
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            age = now - st.st_mtime
+            # Orphaned wrapper/done files older than 1h
+            if (name.endswith('.sh') or name.endswith('.done')) and age > 3600:
+                try:
+                    entry.unlink(); removed += 1; freed += st.st_size
+                except OSError:
+                    pass
+                continue
+            # Legacy plain .log or compressed .ahlog.bin older than TTL
+            if (name.endswith('.log') or name.endswith('.ahlog.bin')) and age > LOG_TTL_SEC:
+                try:
+                    entry.unlink(); removed += 1; freed += st.st_size
+                except OSError:
+                    pass
+                continue
+            if name.endswith('.log') or name.endswith('.ahlog.bin'):
+                kept.append((st.st_mtime, st.st_size, entry))
+        # Enforce hard total budget on logs/ (evict oldest first, legacy .log first)
+        kept.sort(key=lambda x: (0 if x[2].name.endswith('.log') else 1, x[0]))
+        total_bytes = sum(x[1] for x in kept)
+        for _, size, entry in kept:
+            if total_bytes <= LOG_BUDGET_BYTES:
+                break
+            try:
+                entry.unlink(); total_bytes -= size; removed += 1; freed += size
+            except OSError:
+                pass
+
+    jobs_dir = base_dir / 'jobs'
+    if jobs_dir.is_dir():
+        job_files = []
+        for entry in jobs_dir.glob('*.json'):
+            if active_job_id and entry.stem == active_job_id:
+                continue
+            try:
+                st = entry.stat()
+                if now - st.st_mtime > LOG_TTL_SEC:
+                    entry.unlink(); removed += 1; freed += st.st_size
+                else:
+                    job_files.append((st.st_mtime, st.st_size, entry))
+            except OSError:
+                pass
+        job_files.sort(key=lambda x: x[0], reverse=True)
+        for _, size, entry in job_files[50:]:
+            try:
+                entry.unlink(); removed += 1; freed += size
+            except OSError:
+                pass
+
+    # Prune stale disconnected pty-*.json session metadata older than 24h
+    for entry in base_dir.glob('pty-*.json'):
+        try:
+            st = entry.stat()
+            if now - st.st_mtime < 86400:
+                continue
+            data = json.loads(entry.read_text())
+            sock_path = data.get('socket')
+            if data.get('status') != 'connected' or not sock_path or not Path(sock_path).exists():
+                entry.unlink(); removed += 1; freed += st.st_size
+        except Exception:
+            pass
+
+    # Cap wakeups.jsonl at 512 KB (keep last 200 lines)
+    wake_file = base_dir / 'wakeups.jsonl'
+    try:
+        if wake_file.is_file() and wake_file.stat().st_size > 512 * 1024:
+            lines = wake_file.read_text(encoding='utf-8', errors='replace').splitlines()
+            wake_file.write_text('\n'.join(lines[-200:]) + '\n', encoding='utf-8')
+            os.chmod(wake_file, 0o600)
+    except OSError:
+        pass
+    return {'removed': removed, 'freed_bytes': freed}
 
 class CompactTestOutput:
     """Show concise live test progress while the job buffer keeps raw output."""
@@ -85,12 +290,31 @@ class CompactTestOutput:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--repo', required=True); ap.add_argument('--company', default='')
-    ap.add_argument('--state', required=True); ap.add_argument('--allow', action='append', default=[])
+    ap.add_argument('--repo', default=''); ap.add_argument('--company', default='')
+    ap.add_argument('--state', default=''); ap.add_argument('--allow', action='append', default=[])
+    ap.add_argument('--read-log', dest='read_log', default='', help='Decompress and print a .ahlog.bin file')
+    ap.add_argument('--prune', action='store_true', help='Prune expired/oversized PTY logs and stale sessions')
+    ap.add_argument('--base-dir', dest='base_dir', default='', help='Override terminal-sessions directory for --prune')
     a = ap.parse_args()
+    if a.read_log:
+        meta, text = read_compact_bin_log(Path(a.read_log))
+        if meta:
+            sys.stderr.write(json.dumps(meta) + '\n')
+        sys.stdout.write(text)
+        if text and not text.endswith('\n'):
+            sys.stdout.write('\n')
+        return
+    if a.prune:
+        base = Path(a.base_dir) if a.base_dir else (Path.home() / '.config/agents-holding/terminal-sessions')
+        res = prune_pty_storage(base)
+        print(json.dumps(res))
+        return
+    if not a.repo or not a.state:
+        ap.error('--repo and --state are required')
     repo = os.path.realpath(a.repo); state = Path(a.state); state.parent.mkdir(parents=True, exist_ok=True)
     logs_dir = state.parent / 'logs'; logs_dir.mkdir(parents=True, exist_ok=True, mode=0o700); os.chmod(logs_dir, 0o700)
     jobs_dir = state.parent / 'jobs'; jobs_dir.mkdir(parents=True, exist_ok=True, mode=0o700); os.chmod(jobs_dir, 0o700)
+    prune_pty_storage(state.parent)
     # macOS AF_UNIX paths are short; keep the authenticated socket in /tmp and
     # retain its exact path in the 0600 state record.
     sid = 'term-' + secrets.token_hex(12); sock = Path('/tmp') / ('ah-pty-' + secrets.token_hex(10) + '.sock')
@@ -122,6 +346,7 @@ def main():
     srv = open_server(); bound_socket = sock.stat()
     clients = []; jobs = {}; active_job = None
     last_heartbeat = time.monotonic()
+    last_prune = time.monotonic()
 
     def _deliver_wakeup(event, callback, tail_text):
         """Best-effort, non-blocking wake-up delivery after an async/callback PTY job finishes."""
@@ -169,18 +394,23 @@ def main():
         job = jobs.get(job_id)
         if not job: return
         completed_at = time.time(); elapsed = max(0, completed_at - job['started_at'])
-        completed_iso = time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(completed_at))
-        transcript = job['buf'].decode(errors='replace')
-        log_path = logs_dir / f'{sid}-{job_id}.log'
-        log_path.write_bytes(transcript.encode())
-        os.chmod(log_path, 0o600)
+        buf: BoundedLogBuffer = job['buf']
+        transcript = buf.compact_text()
+        log_path = logs_dir / f'{sid}-{job_id}.ahlog.bin'
+        bin_meta = {'session_id': sid, 'job_id': job_id, 'company': meta.get('company'),
+                    'command': job['command'], 'cwd': repo, 'exit_code': exit_code,
+                    'status': status, 'raw_bytes': buf.raw_bytes, 'compact_bytes': len(transcript.encode('utf-8')),
+                    'truncated': buf.truncated, 'started_at': job['started_at'], 'completed_at': completed_at}
+        bin_bytes = write_compact_bin_log(log_path, transcript, bin_meta)
         if job.get('compact_output'):
             job['renderer'].finish()
         event = {'event': 'completion', 'session_id': sid, 'job_id': job_id, 'status': status,
                  'company': meta.get('company'),
                  'command': job['command'], 'cwd': repo, 'repo': repo, 'exit_code': exit_code,
                  'transcript_path': str(log_path),
-                 'transcript_sha256': hashlib.sha256(transcript.encode()).hexdigest(),
+                 'transcript_format': 'ahlog.bin+lzma',
+                 'raw_bytes': buf.raw_bytes, 'bin_bytes': bin_bytes,
+                 'transcript_sha256': buf.sha256_hex(),
                  'started_at': job['started_at'], 'completed_at': completed_at}
         job_record = {**event, 'async': bool(job.get('async')), 'tail': transcript[-4000:]}
         try:
@@ -207,12 +437,16 @@ def main():
             except FileNotFoundError: pass
         del jobs[job_id]; active_job = None
         meta['active_job'] = None; meta['heartbeat_at'] = time.time(); state.write_text(json.dumps(meta))
+        prune_pty_storage(state.parent)
     try:
         print(json.dumps({'session_id': sid, 'status': 'connected', 'repo': repo, 'socket': str(sock),
                           'message': 'PTY registered; this terminal remains attached. Run terminal dispatch from another shell.'}), flush=True)
         while True:
             if time.monotonic() - last_heartbeat >= 20:
                 meta['heartbeat_at'] = time.time(); state.write_text(json.dumps(meta)); last_heartbeat = time.monotonic()
+            if time.monotonic() - last_prune >= PRUNE_INTERVAL_SEC:
+                prune_pty_storage(state.parent, active_job_id=active_job)
+                last_prune = time.monotonic()
             # The PTY process can outlive an IPC socket unlink/replace. A stale
             # socket pathname remains on disk but refuses connections, so check
             # that it still names the socket inode this listener bound.
@@ -243,7 +477,7 @@ def main():
                     try: c.sendall(data)
                     except OSError: clients.remove(c); c.close()
                 if active_job:
-                    jobs[active_job]['buf'] += data
+                    jobs[active_job]['buf'].append(data)
                     if jobs[active_job].get('client') is not None:
                         try: jobs[active_job]['client'].sendall(data)
                         except OSError: pass
@@ -283,7 +517,7 @@ def main():
                     is_async = bool(req.get('async'))
                     callback = req.get('callback') if isinstance(req.get('callback'), dict) else None
                     compact_output = bool(re.search(r'(?:\bmpm\s+test\b|\brun_tests?\.sh\b|\bxcodebuild\b.*\btest\b|(?:^|\s)(?:gradle|gradlew)\b.*\btest\b)', command))
-                    jobs[job_id] = {'marker': marker.encode(), 'client': None if is_async else c, 'command': command, 'started_at': time.time(), 'buf': b'',
+                    jobs[job_id] = {'marker': marker.encode(), 'client': None if is_async else c, 'command': command, 'started_at': time.time(), 'buf': BoundedLogBuffer(),
                                     'async': is_async, 'callback': callback,
                                     'compact_output': compact_output, 'renderer': CompactTestOutput() if compact_output else None}
                     active_job = job_id; meta['active_job'] = {'job_id': job_id, 'command': command, 'started_at': jobs[job_id]['started_at'], 'async': is_async}; state.write_text(json.dumps(meta))
