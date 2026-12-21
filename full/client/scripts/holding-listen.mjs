@@ -351,7 +351,19 @@ async function mirrorSync(company, project, issue, status, updated) {
     await executor(m, { side, issue, status, updated, source_issue: task.source_issue, control_issue: task.control_issue });
   }
 }
+const ALLOW_JIRA_COMMENTS = process.env.AH_JIRA_COMMENTS === "1";
+function appendTicketCache(issue, text, tag = "listener") {
+  try {
+    const key = String(issue ?? "").trim();
+    if (!key) return;
+    const dir = join(repo, ".agents", "cache", "tickets", key);
+    mkdirSync(dir, { recursive: true });
+    const stamp = new Date().toISOString();
+    appendFileSync(join(dir, "updates.md"), `\n### ${stamp} [${tag}]\n${String(text ?? "").trim()}\n`, "utf8");
+  } catch (e) { log(`ticket cache write failed for ${issue}: ${e.message}`); }
+}
 async function comms(issue, text, kind = null) {
+  appendTicketCache(issue, text, kind ?? "update");
   if (kind) {
     try { const it = await mcp("inbox_post", { company, issue, kind, need: L.INBOX_NEED[kind] ?? "needs you", body: String(text).slice(0, 8000) });
       log(`inbox: ${issue} ${kind} -> ${it.short_id}${it.new ? "" : " (updated)"}`);
@@ -359,7 +371,7 @@ async function comms(issue, text, kind = null) {
       // local action prompt for workflow questions, gates, or registration.
     } catch (e) { log(`inbox_post failed: ${e.message}`); }
   }
-  if (commMode[company] === "chat") return log(`chat mode: not commenting on ${issue}${kind ? ` (${kind} is in the CEO inbox)` : ""}`);
+  if (!ALLOW_JIRA_COMMENTS || commMode[company] === "chat") return log(`local-first: logged ${issue} to .agents/cache/tickets/${issue}/updates.md (Jira comment skipped)`);
   if (!jira) return log(`JIRA (no client): ${String(text).slice(0, 160).replace(/\n/g, " ")}`);
   await jira.comment(issue, text).catch((e) => log("Jira comment failed:", e.message));
 }
@@ -379,7 +391,9 @@ async function clearWaitingSignal(issue, event) {
     const meta = await jira.meta(issue);
     if (!(meta.labels ?? []).includes(WAITING_LABEL)) return;
     await jira.labels(issue, [], [WAITING_LABEL]);
-    await jira.comment(issue, `${L.staffTag("ceo")} WAITING CLEARED\nUser action received (${event}); resuming from the saved workflow checkpoint.`);
+    const clearedMsg = `${L.staffTag("ceo")} WAITING CLEARED\nUser action received (${event}); resuming from the saved workflow checkpoint.`;
+    appendTicketCache(issue, clearedMsg, "waiting-cleared");
+    if (ALLOW_JIRA_COMMENTS) await jira.comment(issue, clearedMsg);
     log(`JIRA: cleared ${WAITING_LABEL} on ${issue} after ${event}`);
   } catch (e) { log(`Jira waiting flag clear failed for ${issue}:`, e.message); }
 }
@@ -397,7 +411,11 @@ async function ensureAgentOwnedAssignment(issue, na) {
     if (!account) throw new Error("connected Jira account could not be resolved");
     const after = await jira.meta(issue); if (after.assignee?.accountId && after.assignee.accountId !== account) { claimInFlight.delete(issue); log(`claim: ${issue} lost race to another assignee`); return false; }
     await jira.labels(issue, [AGENT_OWNED_LABEL], [ASSIGNMENT_LABEL]);
-    if (!(meta.labels ?? []).includes(AGENT_OWNED_LABEL)) await jira.comment(issue, `[agent-holding] [Jira Listener] Task picked up from ${na.stage_definition.name}; assigned to the connected listener account and resuming from the current Jira checkpoint.`);
+    if (!(meta.labels ?? []).includes(AGENT_OWNED_LABEL)) {
+      const claimMsg = `[agent-holding] [Jira Listener] Task picked up from ${na.stage_definition.name}; assigned to the connected listener account and resuming from the current Jira checkpoint.`;
+      appendTicketCache(issue, claimMsg, "claim");
+      if (ALLOW_JIRA_COMMENTS) await jira.comment(issue, claimMsg);
+    }
     await mcp("set_task_assignee", { company, task: issue, account });
     log(`claim: ${issue} -> connected Jira account at ${na.stage_definition?.name ?? na.stage}`); claimInFlight.delete(issue); return true;
   } catch (e) {
@@ -414,7 +432,8 @@ async function announceWaiting(issue, na, p) {
     const reason = p.workflow_error ?? (na?.steps ?? []).filter(Boolean).join("\n") ?? `Waiting at ${na?.stage ?? "the current checkpoint"}.`;
     const text = `${L.staffTag("ceo")} WORKFLOW WAITING\n${reason}\n\nHow to continue:\n1. Complete the requested user action (for example: register/reconnect the terminal in this repo, run the exact command, or grant the required local permission).\n2. Comment on this ticket: HOLDING RESUME\n\nThe listener will clear the waiting checkpoint and resume automatically from ${na?.stage ?? "the current stage"}. Do not move the ticket manually unless the note explicitly asks for a status change.`;
     await jira.labels(issue, [WAITING_LABEL]);
-    await jira.comment(issue, text);
+    appendTicketCache(issue, text, "waiting");
+    if (ALLOW_JIRA_COMMENTS) await jira.comment(issue, text);
     try { await mcp("inbox_post", { company, issue, kind: p.workflow_error ? "blocked" : "gate", need: "Jira workflow action required", body: text }); } catch (e) { log(`waiting inbox failed for ${issue}:`, e.message); }
     log(`JIRA: waiting signal ${issue} (${na?.stage ?? "?"})`);
   } catch (e) { log(`Jira waiting signal failed for ${issue}:`, e.message); }
@@ -1563,7 +1582,10 @@ async function jiraOps(issue) {
       const current = await api("GET", "?fields=status");
       const cur = (await current.json())?.fields?.status?.name ?? "";
       if (o.to_names.some((n) => n.toLowerCase() === cur.toLowerCase())) { log(`JIRA: ${o.issue} already in ${cur}`); continue; }
-      if (o.notice) await api("POST", "/comment", adf(o.notice));
+      if (o.notice) {
+        appendTicketCache(o.issue, o.notice, "transition");
+        if (ALLOW_JIRA_COMMENTS) await api("POST", "/comment", adf(o.notice));
+      }
       const tr = (await (await api("GET", "/transitions")).json()).transitions ?? [];
       const hit = o.to_names.map((n) => tr.find((t) => t.to?.name?.toLowerCase() === n.toLowerCase())).find(Boolean);
       if (hit) {
@@ -1573,7 +1595,12 @@ async function jiraOps(issue) {
         if (!o.to_names.some((name) => name.toLowerCase() === actual.toLowerCase())) throw new Error(`JIRA_TRANSITION_UNVERIFIED (requested ${hit.to.name}; read back ${actual || "unknown"})`);
         log(`JIRA: moved ${o.issue} -> ${actual} (verified by read-back)`);
       }
-      else { await api("POST", "/comment", adf(o.fallback_comment)); log(`JIRA: no transition to ${o.to_names.join("|")} for ${o.issue}; commented stage. Manual move needed.`); ok = false; }
+      else {
+        appendTicketCache(o.issue, o.fallback_comment || `No Jira transition to ${o.to_names.join("|")}`, "transition-missing");
+        if (ALLOW_JIRA_COMMENTS) await api("POST", "/comment", adf(o.fallback_comment));
+        log(`JIRA: no transition to ${o.to_names.join("|")} for ${o.issue}; recorded in .agents/cache/tickets/${o.issue}/updates.md. Manual move needed.`);
+        ok = false;
+      }
     } catch (e) {
       ok = false;
       log(`JIRA op failed for ${o.issue}:`, e.message);
