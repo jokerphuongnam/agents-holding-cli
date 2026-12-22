@@ -4,7 +4,7 @@
 // `connect.sh`, and `install.sh`. Never writes license keys or device IDs to any file:
 // every client connects via `mcp-stdio-bridge.mjs`, which reads credentials from Keychain/env at runtime.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -99,7 +99,43 @@ export function detectClients({ home = homedir(), env = process.env, checkApps =
     existsSync(join(home, ".gemini", "settings.json")) ||
     hasBin("gemini", env);
 
-  return { antigravity, gemini, claude: !!findClaude({ home, env }) };
+  return { antigravity, gemini, claude: !!findClaude({ home, env }) || existsSync(claudeJsonPath({ home, env })) || existsSync(dirname(claudeDesktopPath(home))) };
+}
+
+const isOurUrl = (url, urls) => { const n = (u) => String(u ?? "").replace(/\/+$/, ""); return !!url && urls.some((u) => n(u) === n(url)); };
+const claudeJsonPath = ({ home, env }) => (env.CLAUDE_CONFIG_DIR ? join(env.CLAUDE_CONFIG_DIR, ".claude.json") : join(home, ".claude.json"));
+/** Config of the Claude desktop app: its chat runs these servers on this machine, so the Keychain key works there too. */
+export const claudeDesktopPath = (home = homedir()) => join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json");
+
+/** Change ~/.claude.json in place: one-time backup, atomic replace, other settings kept. For machines without the CLI. */
+function editClaudeJson(path, change) {
+  const target = existsSync(path) ? realpathSync(path) : path;
+  const exists = existsSync(target);
+  const obj = exists ? JSON.parse(readFileSync(target, "utf8")) : {};
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error("root JSON value is not an object");
+  if (!change(obj)) return false;
+  if (exists && !existsSync(`${target}.bak-ah`)) copyFileSync(target, `${target}.bak-ah`);
+  const tmp = `${target}.ah-${process.pid}.tmp`;
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", { mode: exists ? statSync(target).mode & 0o777 : 0o600 });
+  renameSync(tmp, target);
+  return true;
+}
+
+/** A project-level entry wins over the user-level one, so an old signed-out HTTP entry there hides the bridge. */
+export function dropShadowingEntries({ home = homedir(), env = process.env, urls = [DEFAULT_URL] }) {
+  const path = claudeJsonPath({ home, env });
+  if (!existsSync(path)) return 0;
+  let n = 0;
+  try {
+    editClaudeJson(path, (obj) => {
+      for (const project of Object.values(obj.projects ?? {})) {
+        if (isOurUrl(project?.mcpServers?.["agents-holding"]?.url, urls)) { delete project.mcpServers["agents-holding"]; n += 1; }
+      }
+      return n > 0;
+    });
+  } catch { return 0; }
+  return n;
 }
 
 /** Path of the Claude Code CLI. GUI and launchd shells often miss its install folder on PATH. */
@@ -109,11 +145,11 @@ export function findClaude({ home = homedir(), env = process.env } = {}) {
 }
 
 /**
- * Register one user-scope MCP server through `claude mcp`. ~/.claude.json is only read here:
- * running Claude sessions rewrite that file, so editing it directly can lose changes.
+ * Register one user-scope MCP server through `claude mcp`, which locks ~/.claude.json against running sessions.
+ * The desktop app has no `claude` command on PATH; there, or when the command fails, edit the file directly.
  */
 export function syncClaudeMcp({ name, entry, home = homedir(), env = process.env, bin = "claude", hasKey = true, urls = [DEFAULT_URL] }) {
-  const path = env.CLAUDE_CONFIG_DIR ? join(env.CLAUDE_CONFIG_DIR, ".claude.json") : join(home, ".claude.json");
+  const path = claudeJsonPath({ home, env });
   let prev = null;
   if (existsSync(path)) {
     try { prev = JSON.parse(readFileSync(path, "utf8"))?.mcpServers?.[name] ?? null; }
@@ -121,18 +157,27 @@ export function syncClaudeMcp({ name, entry, home = homedir(), env = process.env
   }
   if (prev && prev.command === entry.command && JSON.stringify(prev.args) === JSON.stringify(entry.args)) return { path, name, updated: false, alreadyCurrent: true };
   const script = (e) => String(e?.args?.[0] ?? "").split("/").pop();
-  if (prev && !urls.includes(prev.url) && script(prev) !== script(entry)) return { path, name, updated: false, skipped: true, reason: "custom server present" };
+  if (prev && !isOurUrl(prev.url, urls) && script(prev) !== script(entry)) return { path, name, updated: false, skipped: true, reason: "custom server present" };
   // OAuth-only installs have no key for the bridge to read; leave the HTTP entry to them.
-  if (!hasKey) return { path, name, updated: false, skipped: true, reason: "no license key on this machine; use OAuth" };
+  if (!hasKey) return { path, name, updated: false, skipped: true, reason: "no license key on this machine: run holding key import, then holding update" };
   const claude = (...args) => execFileSync(bin, ["mcp", ...args], { env: { ...env, HOME: home }, cwd: home, stdio: "ignore", timeout: 30000 });
   const add = (value) => claude("add-json", "--scope", "user", name, JSON.stringify(value));
+  if (bin) {
+    try {
+      if (prev) claude("remove", "--scope", "user", name);
+      add(entry);
+      return { path, name, updated: true };
+    } catch { /* fall through to the file */ }
+  }
   try {
-    if (prev) claude("remove", "--scope", "user", name);
-    add(entry);
+    editClaudeJson(path, (obj) => {
+      obj.mcpServers = obj.mcpServers && typeof obj.mcpServers === "object" && !Array.isArray(obj.mcpServers) ? obj.mcpServers : {};
+      obj.mcpServers[name] = { type: "stdio", ...entry };
+      return true;
+    });
     return { path, name, updated: true };
   } catch (err) {
-    if (prev) { try { add(prev); } catch { /* reported below */ } }
-    return { path, name, updated: false, skipped: true, reason: `claude mcp failed: ${String(err.message).split("\n")[0]}` };
+    return { path, name, updated: false, skipped: true, reason: `could not write ${path}: ${err.message}` };
   }
 }
 
@@ -205,7 +250,7 @@ export function syncAgentClients({
   const terminalPath = resolve(scriptsDir, "terminal-mcp.mjs");
   const serverEntry = { command: nodeBin, args: [bridgePath] };
   const terminalEntry = { command: nodeBin, args: [terminalPath] };
-  const results = { antigravity: [], gemini: [], claude: [], skills: [] };
+  const results = { antigravity: [], gemini: [], claude: [], claudeDesktop: [], skills: [] };
 
   if (wantAntigravity) {
     const targets = [join(home, ".gemini", "config", "mcp_config.json")];
@@ -232,14 +277,20 @@ export function syncAgentClients({
 
   if (wantClaude) {
     const bin = findClaude({ home, env });
-    if (!bin) results.claude.push({ updated: false, skipped: true, reason: "claude CLI not found" });
-    else {
-      const common = { home, env, bin, hasKey: !!resolveCredentials(env).key, urls: [DEFAULT_URL, env.AH_MCP_URL].filter(Boolean) };
-      results.claude.push(syncClaudeMcp({ ...common, name: "agents-holding", entry: serverEntry }));
-      // terminal-mcp.mjs needs the full client next to it; connect.sh installs only the bridge.
-      if (existsSync(resolve(scriptsDir, "policy.mjs"))) results.claude.push(syncClaudeMcp({ ...common, name: "agents-holding-terminal", entry: terminalEntry, hasKey: true }));
-      results.skills.push(writeSkillIfManaged(join(env.CLAUDE_CONFIG_DIR || join(home, ".claude"), "skills", "agents-holding-ceo", "SKILL.md")));
+    const hasKey = !!resolveCredentials(env).key;
+    const common = { home, env, bin, hasKey, urls: [DEFAULT_URL, env.AH_MCP_URL].filter(Boolean) };
+    const hasTerminal = existsSync(resolve(scriptsDir, "policy.mjs"));
+    if (hasKey) dropShadowingEntries(common);
+    const desktop = claudeDesktopPath(home);
+    if (existsSync(dirname(desktop))) {
+      const keep = (name, script) => { try { const p = JSON.parse(readFileSync(desktop, "utf8"))?.mcpServers?.[name]; return p && !JSON.stringify(p).includes(script) && !JSON.stringify(p).includes(DEFAULT_URL); } catch { return false; } };
+      if (hasKey && !keep("agents-holding", "mcp-stdio-bridge.mjs")) results.claudeDesktop.push(mergeMcpServerConfig(desktop, serverEntry, "agents-holding"));
+      if (hasTerminal && !keep("agents-holding-terminal", "terminal-mcp.mjs")) results.claudeDesktop.push(mergeMcpServerConfig(desktop, terminalEntry, "agents-holding-terminal"));
     }
+    results.claude.push(syncClaudeMcp({ ...common, name: "agents-holding", entry: serverEntry }));
+    // terminal-mcp.mjs needs the full client next to it; connect.sh installs only the bridge.
+    if (hasTerminal) results.claude.push(syncClaudeMcp({ ...common, name: "agents-holding-terminal", entry: terminalEntry, hasKey: true }));
+    results.skills.push(writeSkillIfManaged(join(env.CLAUDE_CONFIG_DIR || join(home, ".claude"), "skills", "agents-holding-ceo", "SKILL.md")));
   }
 
   if (wantAntigravity || wantGemini || existsSync(join(home, ".agents", "skills", "agents-holding-ceo", "SKILL.md"))) {
@@ -276,6 +327,8 @@ if (isMain) {
     lines.push(skipped.length
       ? `Claude Code: ${skipped.map((r) => `${r.name ?? "MCP"} unchanged (${r.reason})`).join(", ")}`
       : `Claude Code MCP ready (${out.results.claude.map((r) => r.name).join(", ")})`);
+    if (out.results.claudeDesktop.some((r) => r.updated || r.alreadyCurrent)) lines.push("Claude desktop app MCP ready");
+    if ([...out.results.claude, ...out.results.claudeDesktop].some((r) => r.updated)) lines.push("quit and reopen Claude to load it");
   }
   const skills = out.results.skills.filter((r) => r.updated).map((r) => r.path);
   if (skills.length) lines.push(`CEO skill synced (${skills.length} path${skills.length > 1 ? "s" : ""})`);

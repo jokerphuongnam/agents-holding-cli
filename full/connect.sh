@@ -137,6 +137,7 @@ has() {
     grok) command -v grok >/dev/null || [ -x "$HOME/.grok/bin/grok" ] ;;
     antigravity|agy) command -v agy >/dev/null || [ -d "$HOME/.gemini/config" ] || [ -d "$HOME/.gemini/antigravity" ] || [ -d "$HOME/.gemini/antigravity-cli" ] || [ -d "/Applications/Antigravity.app" ] || [ -d "$HOME/Applications/Antigravity.app" ] ;;
     gemini) command -v gemini >/dev/null || [ -f "$HOME/.gemini/settings.json" ] ;;
+    claude) command -v claude >/dev/null || [ -f "$HOME/.claude.json" ] || [ -d "$HOME/Library/Application Support/Claude" ] ;;
     *) command -v "$1" >/dev/null ;;
   esac
 }

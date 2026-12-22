@@ -23,8 +23,10 @@ claude mcp add --transport http --scope user agents-holding https://mznrffnvmhmi
 Lệnh trên đăng nhập bằng OAuth (gõ `/mcp` trong Claude Code). Nếu đã có key trong Keychain, dùng cầu nối cục bộ để không phải đăng nhập lại; `holding update` và `full/connect.sh` tự làm việc này:
 
 ```bash
-node ~/.agents-holding/scripts/sync-agent-clients.mjs --claude
+holding update
 ```
+
+Lệnh này gắn MCP vào cả Claude Code lẫn app Claude desktop bằng key có sẵn trong Keychain. Không cần cài lệnh `claude`. Xong thì thoát hẳn app Claude rồi mở lại.
 
 **Codex CLI** (setup installs a tiny Keychain header helper; no shell environment is needed)
 

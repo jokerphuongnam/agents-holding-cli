@@ -44,7 +44,7 @@ if [ -d "$HOME/.gemini/commands" ]; then
   for f in "$HOME/.gemini/commands"/*.toml; do [ -e "$f" ] || continue; grep -qF "$TOML_MARK" "$f" 2>/dev/null && rm -f "$f" || true; done
 fi
 if command -v node >/dev/null; then
-  for cfg in "$HOME/.gemini/config/mcp_config.json" "$HOME/.gemini/antigravity/mcp_config.json" "$HOME/.gemini/antigravity-cli/mcp_config.json" "$HOME/.gemini/settings.json"; do
+  for cfg in "$HOME/.gemini/config/mcp_config.json" "$HOME/.gemini/antigravity/mcp_config.json" "$HOME/.gemini/antigravity-cli/mcp_config.json" "$HOME/.gemini/settings.json" "$HOME/.claude.json" "$HOME/Library/Application Support/Claude/claude_desktop_config.json"; do
     [ -f "$cfg" ] || continue
     node -e 'const fs=require("fs"),p=process.argv[1];let j;try{j=JSON.parse(fs.readFileSync(p,"utf8"))}catch{process.exit(0)}
       if(!j.mcpServers)process.exit(0);let ch=false;

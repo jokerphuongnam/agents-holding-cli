@@ -1,6 +1,6 @@
 // Offline tests for Claude Code: staff runs, launch policy, and MCP registration (used by `holding update`).
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as A from "./agents.mjs";
@@ -54,7 +54,9 @@ fs.writeFileSync(p,JSON.stringify(j));`);
   sync({ AGENTS_HOLDING_KEY: "" });
   assert.deepEqual(servers()["agents-holding"], oauth, "an OAuth-only install keeps its entry");
   sync({ FAIL_ADD: "1" });
-  assert.deepEqual(servers()["agents-holding"], oauth, "a failed switch restores the old entry");
+  assert.ok(servers()["agents-holding"].args[0].endsWith("mcp-stdio-bridge.mjs"), "a failing claude command falls back to the file");
+  assert.ok(servers().keep, "the fallback keeps other servers");
+  writeFileSync(cfg, JSON.stringify({ theme: "dark", mcpServers: { keep: { command: "echo" }, "agents-holding": oauth } }));
   sync();
   assert.ok(servers()["agents-holding"].args[0].endsWith("mcp-stdio-bridge.mjs"));
   assert.ok(servers()["agents-holding-terminal"].args[0].endsWith("terminal-mcp.mjs"));
@@ -65,6 +67,31 @@ fs.writeFileSync(p,JSON.stringify(j));`);
   writeFileSync(cfg, JSON.stringify({ mcpServers: { "agents-holding": { type: "http", url: "https://self.hosted/mcp" } } }));
   sync();
   assert.equal(servers()["agents-holding"].url, "https://self.hosted/mcp", "a custom server is not replaced");
+
+  // 4. Desktop app only: no `claude` command, an old project-level entry, and the chat config
+  const home2 = join(tmp, "home2"), cfg2 = join(home2, ".claude.json"), appDir = join(home2, "Library/Application Support/Claude"), app = join(appDir, "claude_desktop_config.json");
+  mkdirSync(appDir, { recursive: true });
+  writeFileSync(cfg2, JSON.stringify({ oauthAccount: { a: 1 }, projects: { "/r": { mcpServers: { "agents-holding": { type: "http", url: `${DEFAULT_URL}/` }, mine: { command: "x" } } } } }), { mode: 0o600 });
+  writeFileSync(app, JSON.stringify({ globalShortcut: "k", mcpServers: { other: { command: "echo" } } }));
+  const sync2 = (env = {}) => syncAgentClients({ home: home2, nodeBin: "/n/node", checkApps: false, env: { PATH: "/bin:/usr/bin", AH_SKIP_KEYCHAIN: "1", AGENTS_HOLDING_KEY: "ah_test_secret", ...env } });
+  const read = (p) => JSON.parse(readFileSync(p, "utf8"));
+  sync2({ AGENTS_HOLDING_KEY: "" });
+  assert.ok(read(cfg2).projects["/r"].mcpServers["agents-holding"] && !read(app).mcpServers["agents-holding"], "without a key the OAuth entry stays");
+  sync2();
+  assert.ok(read(cfg2).mcpServers["agents-holding"].args[0].endsWith("mcp-stdio-bridge.mjs"));
+  assert.ok(read(cfg2).mcpServers["agents-holding-terminal"]);
+  assert.deepEqual(Object.keys(read(cfg2).projects["/r"].mcpServers), ["mine"], "the shadowing entry is gone, others stay");
+  assert.deepEqual(read(cfg2).oauthAccount, { a: 1 });
+  assert.equal(statSync(cfg2).mode & 0o777, 0o600);
+  assert.ok(existsSync(`${cfg2}.bak-ah`));
+  assert.deepEqual(Object.keys(read(app).mcpServers).sort(), ["agents-holding", "agents-holding-terminal", "other"]);
+  assert.equal(read(app).globalShortcut, "k");
+  assert.ok(!(readFileSync(cfg2, "utf8") + readFileSync(app, "utf8")).includes("ah_test_secret"), "the key is never written");
+  const again = sync2().results;
+  assert.ok([...again.claude, ...again.claudeDesktop].every((r) => r.alreadyCurrent), "second run changes nothing");
+  writeFileSync(cfg2, "{broken");
+  assert.ok(sync2().results.claude.every((r) => r.skipped));
+  assert.equal(readFileSync(cfg2, "utf8"), "{broken", "an unreadable file is not touched");
 
   console.log("PASS claude_code_test: all assertions passed");
 } finally {
