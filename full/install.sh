@@ -149,7 +149,8 @@ fi
 LIST=(); [ -n "$AGENTS" ] && IFS=, read -ra LIST <<<"$AGENTS"
 for a in ${LIST[@]+"${LIST[@]}"}; do case "$a" in
   claude) has claude || { warn "claude not found, skipped"; continue; }
-    if claude mcp get agents-holding >/dev/null 2>&1; then say "Claude Code already has agents-holding"
+    if command -v node >/dev/null && node "$DEST/scripts/sync-agent-clients.mjs" --claude >/dev/null; then say "Claude Code: configured Keychain-backed MCP bridge + registered terminal + CEO skill (no OAuth browser)"
+    elif claude mcp get agents-holding >/dev/null 2>&1; then say "Claude Code already has agents-holding"
     else claude mcp add --transport http --scope user agents-holding "$MCP_URL" >/dev/null && say "Claude Code: added agents-holding (user scope). Run /mcp in claude to sign in with your key."; fi ;;
   codex) has codex || { warn "codex not found, skipped"; continue; }
     CC="$HOME/.codex/config.toml"; mkdir -p "$HOME/.codex"; touch "$CC"
@@ -174,7 +175,7 @@ for a in ${LIST[@]+"${LIST[@]}"}; do case "$a" in
     else warn "node not found; run 'holding update' once Node.js 22+ is installed to configure Antigravity"; fi ;;
   *) warn "unknown agent '$a' (grok|claude|codex|gemini|antigravity)";; esac; done
 
-case ",$AGENTS," in *,grok,*|*,gemini,*|*,antigravity,*|*,agy,*) bash "$DEST/scripts/sync-commands.sh" && say "Slash commands synced (refresh: holding setup sync)" || warn "holding setup sync failed; rerun it later";; esac
+case ",$AGENTS," in *,grok,*|*,claude,*|*,gemini,*|*,antigravity,*|*,agy,*) bash "$DEST/scripts/sync-commands.sh" && say "Slash commands synced (refresh: holding setup sync)" || warn "holding setup sync failed; rerun it later";; esac
 
 cat <<NEXT
 

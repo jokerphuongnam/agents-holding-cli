@@ -35,7 +35,7 @@ export async function runStaff({ home = homedir(), company, role, kind = "text",
   const prov = await getProvider(r.agent, home, { providers: { ...(L.loadGlobalCfg(home).providers ?? {}), ...(cfg.providers ?? {}) } });
   const buf = [], sid = sess?.sid ?? randomUUID(), logDir = join(home, ".config/agents-holding/logs"); mkdirSync(logDir, { recursive: true });
   const ctx = { spawn: simpleSpawn(cwd, buf, { company, role }), stdout: () => Buffer.concat(buf).toString("utf8"), leanHome: r.agent === "grok" ? L.leanGrokHome(home) : null, logDir, log: () => {} };
-  const res = await prov.run({ prompt, system, context, schema, kind, text, cwd, model: r.model, effort: r.effort, sid, resume: !!sess?.resume, bin: r.bin, noTools }, ctx).catch((e) => ({ result: {}, exitCode: 1, error: e.message }));
+  const res = await prov.run({ prompt, system, context, schema, kind, text, cwd, company, role, model: r.model, effort: r.effort, sid, resume: !!sess?.resume, bin: r.bin, noTools }, ctx).catch((e) => ({ result: {}, exitCode: 1, error: e.message }));
   if (opt && !res.error && (prov.supportsResume ?? false)) S.rememberSession(home, { company, role, cwd, kind }, sid, Date.now(), S.contextHash(system, context));
   return { ...res, ...(opt ? { short: S.shortResult(res.error ? { ...res.result, error: res.error } : res.result) } : {}), reused: !!sess?.resume && (prov.supportsResume ?? false), provider: r.agent, model: r.model, effort: r.effort };
 }

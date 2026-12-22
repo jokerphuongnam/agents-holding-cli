@@ -87,7 +87,9 @@ export function nativeConfigs(p, { home, co, role, hookCmd }) {
   const internalGlob = "~/.config/agents-holding/state/*/policy.json";
   const otherPolicies = (() => { try { return readdirSync(join(home, ".config/agents-holding/state")).filter((slug) => slug !== co).map((slug) => join(home, ".config/agents-holding/state", slug, "policy.json")); } catch { return []; } })();
   const deny = [...p.files.deny.filter((g) => g !== internalGlob), ...otherPolicies], sh = p.shell;
-  const claude = { permissions: { allow: sh.allow.map((x) => `Bash(${x}:*)`), deny: [...deny.flatMap((g) => [`Read(${claudePath(g)})`, `Edit(${claudePath(g)})`]), ...sh.deny.map((x) => `Bash(${x}:*)`)] },
+  // In Claude Code rules "/x" is relative to the project; an absolute path needs "//x".
+  const claudeRule = (g) => { const x = claudePath(g); return x.startsWith("/") && !x.startsWith("//") ? `/${x}` : x; };
+  const claude = { permissions: { allow: sh.allow.map((x) => `Bash(${x}:*)`), deny: [...deny.flatMap((g) => [`Read(${claudeRule(g)})`, `Edit(${claudeRule(g)})`]), ...sh.deny.map((x) => `Bash(${x}:*)`)] },
     hooks: { PreToolUse: [{ matcher: "Read|Edit|Write|MultiEdit|Grep|Glob|NotebookEdit|Bash", hooks: [{ type: "command", command: hookCmd }] }] } };
   const codexRules = sh.deny.map((x) => `prefix_rule(pattern=${JSON.stringify(x.split(/\s+/))}, decision="forbidden")`)
     .concat(deny.map((g) => `prefix_rule(pattern=["cat", ${JSON.stringify(g)}], decision="forbidden")`)).join("\n") + "\n";
@@ -134,7 +136,8 @@ export function wrapLaunch({ home = homedir(), co, role, bin, args, env = proces
   const kind = basename(bin).replace(/\.exe$/, ""), nd = join(stateDir(home, co), "native", role); mkdirSync(nd, { recursive: true });
   const hookCmd = `${JSON.stringify(process.execPath)} ${JSON.stringify(join(here, "policy.mjs"))} hook`;
   const N = nativeConfigs(p, { home, co, role, hookCmd }); let a = [...args]; const e = { ...env, AH_COMPANY: co, AH_STAFF: role, AH_POLICY_CWD: cwd };
-  if (kind === "claude") { const f = join(nd, "claude-settings.json"); writeFileSync(f, JSON.stringify(N.claude, null, 2)); a.push("--settings", f); }
+  if (kind === "claude") { const f = join(nd, "claude-settings.json"); writeFileSync(f, JSON.stringify(N.claude, null, 2)); a.unshift("--settings", f); // before the prompt: "--" ends the options
+    e.AGENTS_STAFF = role; } // this run is the staff, not the CEO session that dispatched it (company role gate)
   if (kind === "codex") { const ch = e.CODEX_HOME; if (ch) try { mkdirSync(join(ch, "rules"), { recursive: true }); writeFileSync(join(ch, "rules", "ah-staff.rules"), N.codexRules); } catch {}
     const internalPolicy = join(home, ".config/agents-holding/state", co, "policy.json"); if (existsSync(internalPolicy) && !a.includes("--add-dir")) a.push("--add-dir", dirname(internalPolicy));
     // On managed macOS hosts sandbox-exec may exist but return EPERM. In that

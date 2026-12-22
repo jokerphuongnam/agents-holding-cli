@@ -142,6 +142,17 @@ has() {
 }
 AGENTS="${AH_AGENTS:-}"; if [ -z "$AGENTS" ]; then for a in grok claude codex gemini antigravity; do has $a && AGENTS="$AGENTS,$a"; done; AGENTS="${AGENTS#,}"; fi
 [ -n "$AGENTS" ] || { AGENTS=grok; warn "No agent CLI found; configuring Grok anyway (~/.grok/config.toml)"; }
+# Keychain-backed stdio bridge shared by Claude Code, Gemini CLI, and Antigravity.
+ensure_bridge() {
+  BRIDGE_DIR="$HOME/.agents-holding/scripts"; mkdir -p "$BRIDGE_DIR"; local f
+  if [ ! -f "$BRIDGE_DIR/mcp-stdio-bridge.mjs" ] || [ ! -f "$BRIDGE_DIR/terminal-mcp.mjs" ] || ! grep -qs syncClaudeMcp "$BRIDGE_DIR/sync-agent-clients.mjs"; then
+    for f in kc-guard.mjs mcp-stdio-bridge.mjs terminal-mcp.mjs sync-agent-clients.mjs; do
+      if [ -n "${AH_SRC:-}" ] && [ -f "$AH_SRC/full/client/scripts/$f" ]; then cp "$AH_SRC/full/client/scripts/$f" "$BRIDGE_DIR/$f"
+      else curl -fsSL "https://raw.githubusercontent.com/jokerphuongnam/agents-holding-cli/${AH_BRANCH:-main}/full/client/scripts/$f" -o "$BRIDGE_DIR/$f" || { warn "could not download $f"; return 1; }; fi
+    done
+    chmod a+x "$BRIDGE_DIR/mcp-stdio-bridge.mjs" "$BRIDGE_DIR/terminal-mcp.mjs" "$BRIDGE_DIR/sync-agent-clients.mjs"
+  fi
+}
 HDR='headers = { "Authorization" = "Bearer ${AGENTS_HOLDING_KEY}", "X-AH-Device" = "${AGENTS_HOLDING_DEVICE}", "X-AH-Device-Name" = "${AGENTS_HOLDING_DEVICE_NAME}" }'
 IFS=, read -ra LIST <<<"$AGENTS"
 for a in "${LIST[@]}"; do case "$a" in
@@ -152,6 +163,9 @@ for a in "${LIST[@]}"; do case "$a" in
       say "Grok: updated agents-holding in $GC (backup $GC.bak-ah)"
     else printf '\n[mcp_servers.agents-holding]\ntype = "http"\nurl = "%s"\nenabled = true\nstartup_timeout_sec = 60\n%s\n' "$MCP_URL" "$HDR" >> "$GC"; say "Grok: added agents-holding to $GC"; fi ;;
   claude) has claude || { warn "claude not found, skipped"; continue; }
+    # Read the key at run time: ${AGENTS_HOLDING_KEY} is empty when Claude Code starts outside a login shell.
+    if command -v node >/dev/null && ensure_bridge && node "$BRIDGE_DIR/sync-agent-clients.mjs" --claude >/dev/null; then
+      say "Claude Code: configured Keychain-backed MCP bridge + CEO skill (user scope)"; continue; fi
     claude mcp remove --scope user agents-holding >/dev/null 2>&1 || true
     claude mcp add --transport http --scope user agents-holding "$MCP_URL" --header 'Authorization: Bearer ${AGENTS_HOLDING_KEY}' --header 'X-AH-Device: ${AGENTS_HOLDING_DEVICE}' >/dev/null \
       && say "Claude Code: added agents-holding (user scope, key from env)" || warn "claude mcp add failed" ;;
@@ -165,14 +179,7 @@ for a in "${LIST[@]}"; do case "$a" in
     printf '\n[mcp_servers.agents-holding]\nurl = "%s"\nhttp_headers_helper = "bash %s"\n' "$MCP_URL" "$HELPER" >> "$TMP"
     mv "$TMP" "$CC"; say "Codex: configured remote MCP with Keychain header helper in $CC" ;;
   gemini|antigravity|agy)
-    BRIDGE_DIR="$HOME/.agents-holding/scripts"; mkdir -p "$BRIDGE_DIR"
-    if [ ! -f "$BRIDGE_DIR/mcp-stdio-bridge.mjs" ] || [ ! -f "$BRIDGE_DIR/terminal-mcp.mjs" ] || [ ! -f "$BRIDGE_DIR/sync-agent-clients.mjs" ]; then
-      for f in kc-guard.mjs mcp-stdio-bridge.mjs terminal-mcp.mjs sync-agent-clients.mjs; do
-        if [ -n "${AH_SRC:-}" ] && [ -f "$AH_SRC/full/client/scripts/$f" ]; then cp "$AH_SRC/full/client/scripts/$f" "$BRIDGE_DIR/$f"
-        else curl -fsSL "https://raw.githubusercontent.com/jokerphuongnam/agents-holding-cli/${AH_BRANCH:-main}/full/client/scripts/$f" -o "$BRIDGE_DIR/$f" || { warn "could not download $f"; continue 2; }; fi
-      done
-      chmod a+x "$BRIDGE_DIR/mcp-stdio-bridge.mjs" "$BRIDGE_DIR/terminal-mcp.mjs" "$BRIDGE_DIR/sync-agent-clients.mjs"
-    fi
+    ensure_bridge || continue
     if command -v node >/dev/null; then
       flag="--$a"; [ "$a" = agy ] && flag="--antigravity"
       node "$BRIDGE_DIR/sync-agent-clients.mjs" "$flag" && say "$a: configured Keychain-backed MCP bridge + CEO skill"
@@ -189,10 +196,10 @@ add 'AGENTS_HOLDING_DEVICE_NAME=' "export AGENTS_HOLDING_DEVICE_NAME=\"$AGENTS_H
 say "Shell profile: $PROFILE loads the key and device id from the Keychain"
 
 # 6. Grok slash commands: Grok does not list MCP prompts, it loads ~/.grok/commands/*.md -> sync them (refreshed on every run)
-if [[ ",$AGENTS," == *",grok,"* ]]; then
+if [[ ",$AGENTS," == *",grok,"* || ",$AGENTS," == *",claude,"* ]]; then
   SYNC="${AH_SRC:+$AH_SRC/full/client/scripts/sync-commands.sh}"
   if [ -z "$SYNC" ]; then SYNC="$(mktemp)"; curl -fsSL "https://raw.githubusercontent.com/jokerphuongnam/agents-holding-cli/${AH_BRANCH:-main}/full/client/scripts/sync-commands.sh" -o "$SYNC"; fi
-  bash "$SYNC" ${AH_OWNER:+--owner} && say "Grok slash commands synced into ~/.grok/commands (refresh: rerun this, or holding setup sync)" || warn "could not sync slash commands"
+  bash "$SYNC" ${AH_OWNER:+--owner} && say "Slash commands synced for Grok and Claude Code (refresh: rerun this, or holding setup sync)" || warn "could not sync slash commands"
 fi
 
 # 6b. health check

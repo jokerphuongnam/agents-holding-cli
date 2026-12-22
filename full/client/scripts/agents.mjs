@@ -129,11 +129,11 @@ export function staffRuntime({ env = process.env, cfg = {}, role, text = true, s
   if (r.command) return `$ ${r.command.length > 40 ? r.command.slice(0, 39) + "…" : r.command} (${r.binding?.model ?? "default"} - ${r.binding?.effort ?? "default"})`;
   return `${r.model ?? `${r.agent} default`} - ${r.effort ?? "default"}`;
 }
-export function claudeArgs({ model, text, prompt, schema, system, codeTools = CLAUDE_CODE_TOOLS, maxTurns, effort, context }) {
+export function claudeArgs({ model, text, prompt, schema, system, codeTools = CLAUDE_CODE_TOOLS, maxTurns, effort, context, mcpServers = {} }) {
   if (!text && !maxTurns) maxTurns = Math.max(5, Number(process.env.AH_CODE_MAX_TURNS) || 25);
-  return ["-p", ...(maxTurns ? ["--max-turns", String(maxTurns)] : []), "--output-format", "json", "--no-session-persistence", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands",
+  return ["-p", ...(maxTurns ? ["--max-turns", String(maxTurns)] : []), "--output-format", "json", "--no-session-persistence", "--strict-mcp-config", "--mcp-config", JSON.stringify({ mcpServers }), "--disable-slash-commands",
     "--permission-mode", "bypassPermissions", "--tools", text ? "" : codeTools,
-    ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(system ? ["--system-prompt", system] : []), ...(context ? ["--append-system-prompt", context] : []), "--json-schema", JSON.stringify(schema), prompt];
+    ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(system ? ["--system-prompt", system] : []), ...(context ? ["--append-system-prompt", context] : []), ...(schema ? ["--json-schema", JSON.stringify(schema)] : []), "--", prompt];
 }
 export function codexArgs({ model, text, prompt, schemaFile, system, effort, context }) {
   // Holding's local policy is the authority for staff access.  Codex's

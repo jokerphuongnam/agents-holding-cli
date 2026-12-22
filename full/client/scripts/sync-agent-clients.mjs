@@ -1,20 +1,21 @@
 #!/usr/bin/env node
-// Idempotent MCP + CEO skill setup for Antigravity (IDE / App / agy CLI) and Gemini CLI.
+// Idempotent MCP + CEO skill setup for Claude Code, Antigravity (IDE / App / agy CLI) and Gemini CLI.
 // Called automatically by `holding update`, `holding setup sync`, `bootstrap-local.sh`,
 // `connect.sh`, and `install.sh`. Never writes license keys or device IDs to any file:
-// both clients connect via `mcp-stdio-bridge.mjs`, which reads credentials from Keychain/env at runtime.
+// every client connects via `mcp-stdio-bridge.mjs`, which reads credentials from Keychain/env at runtime.
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { DEFAULT_URL, resolveCredentials } from "./mcp-stdio-bridge.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const SKILL_MARKER = "<!-- synced by agents-holding (sync-agent-clients); edits are overwritten -->";
 
 export const UNIVERSAL_CEO_SKILL = `---
 name: agents-holding-ceo
-description: Use agents-holding as CEO in this current chat (Antigravity, Gemini CLI, or Codex). Load holding or company context, coordinate configured specialist agents, and follow company Jira workflows. Use for /ceo requests, company setup, staff delegation, or workflow tasks.
+description: Use agents-holding as CEO in this current chat (Claude Code, Antigravity, Gemini CLI, or Codex). Load holding or company context, coordinate configured specialist agents, and follow company Jira workflows. Use for /ceo requests, company setup, staff delegation, or workflow tasks.
 ---
 
 # agents-holding CEO
@@ -98,7 +99,41 @@ export function detectClients({ home = homedir(), env = process.env, checkApps =
     existsSync(join(home, ".gemini", "settings.json")) ||
     hasBin("gemini", env);
 
-  return { antigravity, gemini };
+  return { antigravity, gemini, claude: !!findClaude({ home, env }) };
+}
+
+/** Path of the Claude Code CLI. GUI and launchd shells often miss its install folder on PATH. */
+export function findClaude({ home = homedir(), env = process.env } = {}) {
+  if (hasBin("claude", env)) return "claude";
+  return [join(home, ".local", "bin", "claude"), join(home, ".claude", "local", "claude")].find((p) => existsSync(p)) ?? null;
+}
+
+/**
+ * Register one user-scope MCP server through `claude mcp`. ~/.claude.json is only read here:
+ * running Claude sessions rewrite that file, so editing it directly can lose changes.
+ */
+export function syncClaudeMcp({ name, entry, home = homedir(), env = process.env, bin = "claude", hasKey = true, urls = [DEFAULT_URL] }) {
+  const path = env.CLAUDE_CONFIG_DIR ? join(env.CLAUDE_CONFIG_DIR, ".claude.json") : join(home, ".claude.json");
+  let prev = null;
+  if (existsSync(path)) {
+    try { prev = JSON.parse(readFileSync(path, "utf8"))?.mcpServers?.[name] ?? null; }
+    catch (err) { return { path, name, updated: false, skipped: true, reason: `invalid JSON (${err.message})` }; }
+  }
+  if (prev && prev.command === entry.command && JSON.stringify(prev.args) === JSON.stringify(entry.args)) return { path, name, updated: false, alreadyCurrent: true };
+  const script = (e) => String(e?.args?.[0] ?? "").split("/").pop();
+  if (prev && !urls.includes(prev.url) && script(prev) !== script(entry)) return { path, name, updated: false, skipped: true, reason: "custom server present" };
+  // OAuth-only installs have no key for the bridge to read; leave the HTTP entry to them.
+  if (!hasKey) return { path, name, updated: false, skipped: true, reason: "no license key on this machine; use OAuth" };
+  const claude = (...args) => execFileSync(bin, ["mcp", ...args], { env: { ...env, HOME: home }, cwd: home, stdio: "ignore", timeout: 30000 });
+  const add = (value) => claude("add-json", "--scope", "user", name, JSON.stringify(value));
+  try {
+    if (prev) claude("remove", "--scope", "user", name);
+    add(entry);
+    return { path, name, updated: true };
+  } catch (err) {
+    if (prev) { try { add(prev); } catch { /* reported below */ } }
+    return { path, name, updated: false, skipped: true, reason: `claude mcp failed: ${String(err.message).split("\n")[0]}` };
+  }
 }
 
 export function mergeMcpServerConfig(filePath, serverEntry, serverName = "agents-holding") {
@@ -158,17 +193,19 @@ export function syncAgentClients({
   nodeBin = resolveStableNodeBin(),
   forceAntigravity = false,
   forceGemini = false,
+  forceClaude = false,
   checkApps = true,
 } = {}) {
   const detected = detectClients({ home, env, checkApps });
   const wantAntigravity = forceAntigravity || detected.antigravity;
   const wantGemini = forceGemini || detected.gemini;
+  const wantClaude = forceClaude || detected.claude;
 
   const bridgePath = resolve(scriptsDir, "mcp-stdio-bridge.mjs");
   const terminalPath = resolve(scriptsDir, "terminal-mcp.mjs");
   const serverEntry = { command: nodeBin, args: [bridgePath] };
   const terminalEntry = { command: nodeBin, args: [terminalPath] };
-  const results = { antigravity: [], gemini: [], skills: [] };
+  const results = { antigravity: [], gemini: [], claude: [], skills: [] };
 
   if (wantAntigravity) {
     const targets = [join(home, ".gemini", "config", "mcp_config.json")];
@@ -193,11 +230,23 @@ export function syncAgentClients({
     results.skills.push(writeSkillIfManaged(join(home, ".gemini", "skills", "agents-holding-ceo", "SKILL.md")));
   }
 
+  if (wantClaude) {
+    const bin = findClaude({ home, env });
+    if (!bin) results.claude.push({ updated: false, skipped: true, reason: "claude CLI not found" });
+    else {
+      const common = { home, env, bin, hasKey: !!resolveCredentials(env).key, urls: [DEFAULT_URL, env.AH_MCP_URL].filter(Boolean) };
+      results.claude.push(syncClaudeMcp({ ...common, name: "agents-holding", entry: serverEntry }));
+      // terminal-mcp.mjs needs the full client next to it; connect.sh installs only the bridge.
+      if (existsSync(resolve(scriptsDir, "policy.mjs"))) results.claude.push(syncClaudeMcp({ ...common, name: "agents-holding-terminal", entry: terminalEntry, hasKey: true }));
+      results.skills.push(writeSkillIfManaged(join(env.CLAUDE_CONFIG_DIR || join(home, ".claude"), "skills", "agents-holding-ceo", "SKILL.md")));
+    }
+  }
+
   if (wantAntigravity || wantGemini || existsSync(join(home, ".agents", "skills", "agents-holding-ceo", "SKILL.md"))) {
     results.skills.push(writeSkillIfManaged(join(home, ".agents", "skills", "agents-holding-ceo", "SKILL.md")));
   }
 
-  return { detected: { antigravity: wantAntigravity, gemini: wantGemini }, bridgePath, terminalPath, results };
+  return { detected: { antigravity: wantAntigravity, gemini: wantGemini, claude: wantClaude }, bridgePath, terminalPath, results };
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -207,6 +256,7 @@ if (isMain) {
   const out = syncAgentClients({
     forceAntigravity: forceAll || args.has("--antigravity") || args.has("--agy"),
     forceGemini: forceAll || args.has("--gemini"),
+    forceClaude: forceAll || args.has("--claude"),
   });
   if (args.has("--json")) {
     console.log(JSON.stringify(out, null, 2));
@@ -221,7 +271,14 @@ if (isMain) {
     const paths = [...new Set(out.results.gemini.filter((r) => !r.skipped).map((r) => r.path))];
     lines.push(`Gemini CLI MCP + Terminal ready (${paths.join(", ")})`);
   }
+  if (out.detected.claude) {
+    const skipped = out.results.claude.filter((r) => r.skipped);
+    lines.push(skipped.length
+      ? `Claude Code: ${skipped.map((r) => `${r.name ?? "MCP"} unchanged (${r.reason})`).join(", ")}`
+      : `Claude Code MCP ready (${out.results.claude.map((r) => r.name).join(", ")})`);
+  }
   const skills = out.results.skills.filter((r) => r.updated).map((r) => r.path);
   if (skills.length) lines.push(`CEO skill synced (${skills.length} path${skills.length > 1 ? "s" : ""})`);
-  console.log(lines.length ? lines.join(" · ") : "Antigravity / Gemini CLI not detected (pass --antigravity or --gemini to force)");
+  if (args.has("--claude") && !out.results.claude.some((r) => r.name === "agents-holding" && (r.updated || r.alreadyCurrent))) process.exitCode = 1;
+  console.log(lines.length ? lines.join(" · ") : "Claude Code / Antigravity / Gemini CLI not detected (pass --claude, --antigravity or --gemini to force)");
 }
