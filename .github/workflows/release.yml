@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
+  # Button on the Actions page: releases full/client/scripts/VERSION from main and creates its tag.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -15,23 +17,32 @@ jobs:
   client:
     needs: verify
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
       - name: Verify tag matches client version
+        id: release
         shell: bash
         run: |
-          tag="${GITHUB_REF_NAME#v}"
           version="$(tr -d '\r\n' < full/client/scripts/VERSION)"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            [ "$GITHUB_REF" = refs/heads/main ] || { echo "Run this from main." >&2; exit 1; }
+            tag="$version"
+          else tag="${GITHUB_REF_NAME#v}"; fi
           [[ "$tag" =~ ^[0-9]{10}$ && "$tag" = "$version" ]] || {
             echo "Release tag must match full/client/scripts/VERSION (YYYYMMDDNN)." >&2
             exit 1
           }
+          echo "tag=v$tag" >> "$GITHUB_OUTPUT"
       - name: Package public distribution
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
         run: |
           mkdir -p dist
           tar --exclude=.git --exclude=./dist --exclude=./dist/** \
-            -czf "dist/agents-holding-cli-${GITHUB_REF_NAME}.tar.gz" .
-          git archive --format=zip --output="dist/agents-holding-cli-${GITHUB_REF_NAME}.zip" HEAD
+            -czf "dist/agents-holding-cli-${TAG}.tar.gz" .
+          git archive --format=zip --output="dist/agents-holding-cli-${TAG}.zip" HEAD
       - uses: actions/upload-artifact@v7
         with:
           name: client-distribution
@@ -52,9 +63,11 @@ jobs:
       - name: Publish release assets
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.client.outputs.tag }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
+          gh release create "$TAG" dist/* \
+            --target "$GITHUB_SHA" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "$GITHUB_REF_NAME" \
+            --title "$TAG" \
             --latest \
             --generate-notes
