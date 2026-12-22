@@ -9,14 +9,15 @@ import * as L from "./lean.mjs";
 import { getProvider } from "./providers/index.mjs";
 import * as S from "./subagent.mjs";
 import * as POL from "./policy.mjs";
+import * as X from "./resilience.mjs";
 export function simpleSpawn(cwd, buf, pol = {}) {
   return (args, o = {}) => new Promise((res) => {
     const env0 = { ...(o.env ?? process.env), ...(o.home ? { GROK_HOME: o.home } : {}) }; delete env0.AGENTS_HOLDING_KEY; // staff runs never get server access
     const w = POL.wrapLaunch({ co: pol.company, role: pol.role, bin: o.bin, args, env: env0, cwd }), env = w.env; // unified staff policy: native config + OS sandbox
     const ch = spawn(w.bin, w.args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
-    ch.stdout.on("data", (d) => buf.push(d)); ch.stderr.on("data", () => {});
+    ch.stdout.on("data", (d) => buf.push(d)); ch.stderr.on("data", (d) => { buf.err = ((buf.err ?? "") + d).slice(-4000); });
     const t = setTimeout(() => ch.kill("SIGTERM"), Number(process.env.AH_RUN_TIMEOUT_MS) || 15 * 60000);
-    ch.on("close", (c, s) => { clearTimeout(t); res(c ?? s); }); ch.on("error", () => { clearTimeout(t); res(127); });
+    ch.on("close", (c, s) => { clearTimeout(t); res(c ?? s); }); ch.on("error", (e) => { buf.err = e.message; clearTimeout(t); res(127); });
   });
 }
 export async function runStaff({ home = homedir(), company, role, kind = "text", prompt, system, schema, cwd = process.cwd(), stageModel = null, noTools = false, context = null, files = [], history = null, continue: cont, opt = S.optOn() }) {
@@ -29,15 +30,32 @@ export async function runStaff({ home = homedir(), company, role, kind = "text",
   const repoCfg = (() => { try { const j = JSON.parse(readFileSync(join(cwd, ".agents", "company.json"), "utf8")); return { ...j, staff: L.flattenStaffs(j.staffs ?? j.staff ?? {}) }; } catch { return {}; } })();
   const baseCfg = L.loadAgentCfg(home, company), cfg = { ...baseCfg, ...repoCfg, staff: { ...(baseCfg.staff ?? {}), ...(repoCfg.staff ?? {}) } }, text = kind !== "code";
   const r = L.resolveAgent({ cfg, text, role, stageModel });
-  if (r.command) { const { runCommand } = await import("./providers/command.mjs");
-    const res = await runCommand(r.binding, { prompt, system, context, cwd, company, role }).catch((e) => ({ result: {}, exitCode: 1, error: e.message }));
-    return { ...res, provider: "command", command: r.command, model: r.binding?.model ?? null, effort: r.binding?.effort ?? null }; }
-  const prov = await getProvider(r.agent, home, { providers: { ...(L.loadGlobalCfg(home).providers ?? {}), ...(cfg.providers ?? {}) } });
-  const buf = [], sid = sess?.sid ?? randomUUID(), logDir = join(home, ".config/agents-holding/logs"); mkdirSync(logDir, { recursive: true });
-  const ctx = { spawn: simpleSpawn(cwd, buf, { company, role }), stdout: () => Buffer.concat(buf).toString("utf8"), leanHome: r.agent === "grok" ? L.leanGrokHome(home) : null, logDir, log: () => {} };
-  const res = await prov.run({ prompt, system, context, schema, kind, text, cwd, company, role, model: r.model, effort: r.effort, sid, resume: !!sess?.resume, bin: r.bin, noTools }, ctx).catch((e) => ({ result: {}, exitCode: 1, error: e.message }));
-  if (opt && !res.error && (prov.supportsResume ?? false)) S.rememberSession(home, { company, role, cwd, kind }, sid, Date.now(), S.contextHash(system, context));
-  return { ...res, ...(opt ? { short: S.shortResult(res.error ? { ...res.result, error: res.error } : res.result) } : {}), reused: !!sess?.resume && (prov.supportsResume ?? false), provider: r.agent, model: r.model, effort: r.effort };
+  const logDir = join(home, ".config/agents-holding/logs"); mkdirSync(logDir, { recursive: true });
+  const providers = { ...(L.loadGlobalCfg(home).providers ?? {}), ...(cfg.providers ?? {}) };
+  const once = async (c, first) => {
+    if (c.command) { const { runCommand, kindOf } = await import("./providers/command.mjs");
+      const res = await runCommand(c.binding, { prompt, system, context, cwd, company, role }).catch((e) => ({ result: {}, exitCode: 1, error: e.message }));
+      return { ...res, kind: kindOf(c.command), provider: "command", command: c.command, model: c.binding?.model ?? null, effort: c.binding?.effort ?? null }; }
+    const buf = [], sid = (first && sess?.sid) || randomUUID(), resume = first && !!sess?.resume;
+    const ctx = { spawn: simpleSpawn(cwd, buf, { company, role }), stdout: () => Buffer.concat(buf).toString("utf8"), leanHome: c.agent === "grok" ? L.leanGrokHome(home) : null, logDir, log: () => {} };
+    let prov = {}, res;
+    try { prov = await getProvider(c.agent, home, { providers }); res = await prov.run({ prompt, system, context, schema, kind, text, cwd, company, role, model: c.model, effort: c.effort, sid, resume, bin: c.bin, noTools }, ctx); }
+    catch (e) { res = { result: {}, exitCode: 1, error: e.message }; }
+    // A CLI that only wrote to stderr used to look like an empty answer.
+    if (!res.error && res.exitCode && !Object.keys(res.result ?? {}).length) res = { ...res, error: String(buf.err || ctx.stdout().slice(-600) || `${c.agent} exited ${res.exitCode}`).trim().slice(-600) };
+    if (opt && !res.error && (prov.supportsResume ?? false)) S.rememberSession(home, { company, role, cwd, kind }, sid, Date.now(), S.contextHash(system, context));
+    return { ...res, kind: c.agent, reused: resume && (prov.supportsResume ?? false), provider: c.agent, model: c.model, effort: c.effort };
+  };
+  const cands = r.chain.map((c) => ({ ...c, provider: c.command ? null : c.agent })), switched = [];
+  let i = 0, res = await once(cands[0], true);
+  while (res.error) {
+    const c = X.classifyAgentError(res.kind, res.error, res.exitCode), next = c.switchable ? X.nextCandidate(cands, i, c.cause) : -1;
+    if (next < 0) break;
+    switched.push(X.switchNote(L.getLang(), L.candidateLabel(cands[i]), L.candidateLabel(cands[next]), c));
+    i = next; res = await once(cands[i], false);
+  }
+  const { kind: _kind, ...answer } = res;
+  return { ...answer, ...(switched.length ? { switched } : {}), ...(opt && !res.command ? { short: S.shortResult(res.error ? { ...res.result, error: res.error } : res.result) } : {}) };
 }
 /** Several small same-type tasks -> as few staff calls as possible; returns one short result per task, in input order. */
 export async function runBatch(tasks, common = {}) {

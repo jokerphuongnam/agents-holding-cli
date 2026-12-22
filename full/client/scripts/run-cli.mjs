@@ -103,8 +103,9 @@ const r = await runStaff({ company, role: staff, kind: "code", noTools: false, c
   system: `Use repository tools when the task requires inspection or changes. The registered interactive terminal is company-scoped. This run belongs to company ${company} and repo ${repo}; never inspect, list, or use another company's staff or terminals. The terminal is for QC/check commands and launching subagents with 'holding staff run', not for direct Git or implementation commands. All subagent roles available for this company may be dispatched according to the task; do not restrict dispatch to QC. List only this company's sessions with 'holding terminal status --company ${shellQuote(company)} --repo ${shellQuote(repo)}', then dispatch with 'holding terminal dispatch --company ${shellQuote(company)} --repo ${shellQuote(repo)} <session-id> "<command>"'. Wait for completion and capture the terminal output; never redispatch a command while it is busy. Do not register, unregister, or close a terminal unless the user explicitly asks. Follow the task exactly; do not modify files for a read-only review.`,
   context: L.contextOf({ brief: b, lang, company, repo }),
   prompt: task, continue: flag("--continue") ? true : flag("--new") ? false : undefined });
+for (const note of r.switched ?? []) console.error(`[${staff}] ${note}`);
 const tag = `${staff} - ${r.provider} · ${r.model ?? "default"} - ${r.effort ?? "default"}`;
-if (flag("--json")) { console.log(JSON.stringify({ staff, company, provider: r.provider, model: r.model, effort: r.effort, result: r.result ?? r.text, error: r.error })); process.exit(r.error ? 1 : 0); }
+if (flag("--json")) { console.log(JSON.stringify({ staff, company, provider: r.provider, model: r.model, effort: r.effort, result: r.result ?? r.text, error: r.error, switched: r.switched })); process.exit(r.error ? 1 : 0); }
 if (r.error) { console.error(`[${staff}] (${tag}) failed: ${r.error}`); process.exit(1); }
 const o = r.result; console.log(`[${staff}] (${tag})${r.reused ? " (same session)" : ""}`);
 if (r.short) { console.log(S.renderShort(r.short)); process.exit(0); }

@@ -34,6 +34,7 @@ const T = {
               "auto" (default): {context}/{context_file} if used, else claude --append-system-prompt-file,
               codex -c developer_instructions, grok --rules, other CLIs env AH_CONTEXT_FILE; "none"; or a file path
    timeout    seconds before the run is killed (default 900)
+   fallback   list tried in order when the model or CLI fails, e.g. ["claude/haiku", "codex/gpt-5", "grok"] (or full commands)
    env        extra environment {"K": "V"} (the server key is never passed)
    jira_user  optional Jira assignee for this staff (accountId or email). Empty = the connected Jira account the Jira Listener
               uses. Set when the staff picks the card up (same moment as the staff:<id> label). For a future team mode.
@@ -57,6 +58,7 @@ const T = {
               "auto" (mặc định): {context}/{context_file} nếu có, nếu không thì claude --append-system-prompt-file,
               codex -c developer_instructions, grok --rules, CLI khác qua biến môi trường AH_CONTEXT_FILE; "none"; hoặc đường dẫn file
    timeout    số giây trước khi dừng lần chạy (mặc định 900)
+   fallback   danh sách thử lần lượt khi model hoặc CLI lỗi, ví dụ ["claude/haiku", "codex/gpt-5", "grok"] (hoặc cả câu lệnh)
    env        biến môi trường thêm {"K": "V"} (khóa server không bao giờ được truyền)
    jira_user  (tùy chọn) người được giao trên Jira cho nhân viên này (accountId hoặc email). Để trống = tài khoản Jira
               mà Jira Listener đang dùng. Gán ngay khi nhân viên nhận thẻ (cùng lúc với nhãn staff:<id>). Dành cho chế độ team sau này.

@@ -25,7 +25,7 @@ usage: holding <noun> <verb> [args]   (chat: /<noun> <verb> ...; no verb = list/
   company deny add|remove <path> [--replace <file>] | company deny list                  (all staff of the company)
   company process templates | list | setup | add --template <T> --from <SRC> [--to P1,P2] [--status S] [--link-type T] | add-json '<json>' | remove <id>
   process rule add --template parent-auto-done --project KEY [--exclude-epics] [--enable] | list | remove <id> | test <id> [--issue KEY]
-  staff set <staff> <provider> <model> [low|medium|high] | set <staff> "<command with {prompt}>" | unset <staff>   [--company X]
+  staff set <staff> <provider> <model> [low|medium|high] [--fallback <provider/model>,...|none] | set <staff> "<command with {prompt}>" | unset <staff>   [--company X]
   staff run <staff> "<task>" [--proceed] | staff test <staff> | staff presets   (headless sub-agent runners, local LLMs too)
   staff add <role> --preset <id> [--model M]   attach a headless runner (no chat window)
   task list [all] | history [n] | plan <KEY> | set <KEY> --staff <role> | add "<description>" | split <KEY>   (add/split: in your agent)
@@ -37,7 +37,7 @@ usage: holding <noun> <verb> [args]   (chat: /<noun> <verb> ...; no verb = list/
   company create [name] [--parent P]   (name optional = this folder; also: holding create company [name]) | rename <c> <name> | pause|resume|archive <c> | delete <c> --confirm <c> | move <c> --parent <P|none>
   company staff move <role> <from> <to> | staff assign <role> <c> | link <c> <KEY> | unlink <c> | config [c] [set|unset <key> <value>] | config defaults
   company migrate <local company folder> [--parent P] [--dry-run]   (bring an older local company into holding; originals kept)
-  company set lang <code|auto> | communication [jira+chat|chat] | auto-pr on|off | convention "<text>" | agent [grok|claude|codex|gemini|antigravity] [--model M]
+  company set lang <code|auto> | communication [jira+chat|chat] | auto-pr on|off | convention "<text>" | agent [grok|claude|codex|gemini|antigravity] [--model M] [--fallback <provider/model>,...]
   listener start [--repo DIR] | restart [--repo DIR] | stop | status [--server] | logs [-f] | autostart on|off | run [--repo DIR] [--once]
   jira connect [--switch] | status | logout   (OAuth in Keychain; legacy: jira connect <site> <email>) | setup-workflow <site> <email> <KEY> [--board-id ID] [--dry-run] | connect-events '<setup_url>' | sources
   jira list [column] | show KEY | board | columns plan|verify|apply|restore <board-id> (--one-per-status | --layout FILE) [--project KEY] [--confirm] [--backup FILE] | add "title" [desc] | move KEY <column> | comment KEY "text" | edit KEY [--description-file FILE] [--label-add L] [--label-remove L] [--assignee ACCOUNT_ID] [--fields-json JSON]   [--project KEY] | listen
