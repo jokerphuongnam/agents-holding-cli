@@ -15,7 +15,14 @@ The Jira Listener handles three kinds of failure without losing work. It never i
 ## 2. Agent expired / unavailable → `agent-blocked` + fallback
 - Each CLI's exit code and output are classified as one of: login expired, out of credits/quota, rate limited, CLI missing, context lost or timed out.
 - **Rate limit:** retried automatically with backoff (30s → 60s → 120s).
-- **Fallback:** add a `fallback` list per staff member in `state/<company>/agents.jsonc`. On a login, quota, missing-CLI or rate-limit error, the next command is used automatically, and the card notes the switch.
+- **Model refused** (renamed, retired, not on your plan): the run continues with the provider's own default model, even with no fallback configured. A model saved for another provider is ignored after you switch provider.
+- **Fallback:** give a staff member, or the whole company, an ordered list. On a model, login, quota, missing-CLI or rate-limit error the next entry is used automatically, and the card (or `holding staff run`) notes the switch.
+  ```bash
+  holding staff set developer claude sonnet --fallback haiku,codex/gpt-5,grok   # a bare name is a model of the same provider
+  holding company set agent claude --model sonnet --fallback haiku,grok         # every staff member without its own list
+  holding staff set developer claude sonnet --fallback none                     # clear it
+  ```
+  Another provider is used only when it is on your list. Entries can also be full commands in `state/<company>/agents.jsonc`:
   ```jsonc
   "developer": { "command": "claude -p … \"{prompt}\"", "fallback": ["codex exec --json … \"{prompt}\"", "grok --single \"{prompt}\" --output-format json"] }
   ```

@@ -66,8 +66,9 @@ for (const role of roles) {
     } else m = fb;
   }
   if (m?.command) { try { A.setStaff(home, company, role, null); A.setStaff(home, company, role, m); console.log(`✅ ${A.bindingLabel(role, m)}`); } catch (e) { console.log(`❌ ${role}: ${e.message}`); } continue; }
+  const kept = A.loadAgentCfg(home, company).staff?.[role]?.fallback;
   if (!m?.provider) { console.log(`⚠ ${role}: unbound, uses the company default (bind: holding staff set ${role} <provider> <model> [effort])`); continue; }
-  try { A.setStaff(home, company, role, null); A.setStaff(home, company, role, { provider: m.provider, model: m.model ?? null, effort: m.effort ?? null }); console.log(`✅ ${A.bindingLabel(role, A.loadAgentCfg(home, company).staff[role])}`); }
+  try { A.setStaff(home, company, role, null); A.setStaff(home, company, role, { provider: m.provider, model: m.model ?? null, effort: m.effort ?? null, fallback: m.fallback ?? kept }); console.log(`✅ ${A.bindingLabel(role, A.loadAgentCfg(home, company).staff[role])}`); }
   catch (e) { console.log(`❌ ${role}: ${e.message}`); }
 }
 rl?.close(); if (tty) process.stdin.destroy(); // menus + per-question readline leave the tty handle referenced

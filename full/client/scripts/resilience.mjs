@@ -11,7 +11,9 @@ const FIX = {
   grok: { auth: "grok login", quota: "check your xAI plan/credits", missing: "install the grok CLI, then: grok login" },
   ollama: { auth: "-", quota: "-", missing: "brew install ollama && ollama serve" },
 };
+const MODEL_FIX = "pick another model: holding staff set <staff> <provider> <model>, or add --fallback <provider/model>,...";
 const RX = {
+  model: /issue with the selected model|model_not_found|(unknown|invalid|unsupported|unrecognized) model\b|\bmodel\b.{0,100}(not found|does ?n[o']t exist|may not exist|(is )?not (supported|available|allowed)|unavailable|no longer available|do(es)? not have access|has been (retired|deprecated))|not_found_error.{0,60}\bmodel\b|(not supported|unsupported).{0,60}\bmodel\b/i,
   missing: /ENOENT|command not found|No such file or directory.*(spawn|exec)|not recognized as an internal/i,
   auth: /not logged in|please (run )?.{0,20}login|log ?in (again|required)|unauthori[sz]ed|\b401\b|invalid (api[ _-]?key|x-api-key|token)|(token|session|credentials?) (has )?expired|authentication (failed|error|required)|refresh token/i,
   quota: /insufficient_quota|quota (exceeded|exhausted)|exceeded your (current )?quota|out of credits|credit balance is too low|billing|usage limit|payment required|\b402\b|plan limit/i,
@@ -23,19 +25,20 @@ export function classifyAgentError(kind, out = "", code = 1) {
   const s = String(out ?? "").slice(-8000), k = FIX[kind] ? kind : "grok";
   let cause = "unknown";
   if (code === 127 || RX.missing.test(s)) cause = "missing";
+  else if (RX.model.test(s.slice(-1500))) cause = "model";
   else if (RX.quota.test(s)) cause = "quota";
   else if (RX.auth.test(s)) cause = "auth";
   else if (RX.rate_limit.test(s)) cause = "rate_limit";
   else if (RX.compaction.test(s)) cause = "compaction";
   else if (code === "SIGTERM" || code === "SIGKILL") cause = "timeout";
-  const fix = FIX[k][cause] ?? (cause === "rate_limit" ? "wait a few minutes; retried automatically with backoff" : cause === "compaction" ? "resumes from the checkpoint automatically; if it repeats: holding staff run <KEY> --proceed" : null);
+  const fix = FIX[k][cause] ?? (cause === "model" ? MODEL_FIX : null) ?? (cause === "rate_limit" ? "wait a few minutes; retried automatically with backoff" : cause === "compaction" ? "resumes from the checkpoint automatically; if it repeats: holding staff run <KEY> --proceed" : null);
   const line = (s.split("\n").reverse().find((l) => RX[cause]?.test(l)) ?? s.trim().split("\n").at(-1) ?? "").trim().slice(0, 200);
-  return { cause, kind: k, fix, retry: cause === "rate_limit" || cause === "compaction", switchable: ["auth", "quota", "missing", "rate_limit"].includes(cause), detail: line };
+  return { cause, kind: k, fix, retry: cause === "rate_limit" || cause === "compaction", switchable: ["model", "auth", "quota", "missing", "rate_limit"].includes(cause), detail: line };
 }
 export class AgentError extends Error { constructor(c, msg) { super(msg ?? `${c.kind} ${c.cause}${c.detail ? `: ${c.detail}` : ""}`); this.agent = c; } }
 const CAUSE_TXT = {
-  en: { auth: "login expired / not logged in", quota: "out of credits / quota exceeded", rate_limit: "rate limited (retries used up)", missing: "CLI not installed / not found", compaction: "context lost (compaction/truncation) twice", timeout: "timed out", unknown: "failed" },
-  vi: { auth: "phiên đăng nhập hết hạn / chưa đăng nhập", quota: "hết credit / vượt quota", rate_limit: "bị giới hạn tốc độ (đã thử lại hết lượt)", missing: "chưa cài CLI / không tìm thấy", compaction: "mất ngữ cảnh (compaction/cắt bớt) hai lần", timeout: "quá thời gian", unknown: "lỗi" },
+  en: { model: "model not available", auth: "login expired / not logged in", quota: "out of credits / quota exceeded", rate_limit: "rate limited (retries used up)", missing: "CLI not installed / not found", compaction: "context lost (compaction/truncation) twice", timeout: "timed out", unknown: "failed" },
+  vi: { model: "model không dùng được", auth: "phiên đăng nhập hết hạn / chưa đăng nhập", quota: "hết credit / vượt quota", rate_limit: "bị giới hạn tốc độ (đã thử lại hết lượt)", missing: "chưa cài CLI / không tìm thấy", compaction: "mất ngữ cảnh (compaction/cắt bớt) hai lần", timeout: "quá thời gian", unknown: "lỗi" },
 };
 export function blockedComment(lang, c, { cmd, stage, tried = [] } = {}) {
   const vi = lang === "vi", T = CAUSE_TXT[vi ? "vi" : "en"];
@@ -50,11 +53,22 @@ export function blockedComment(lang, c, { cmd, stage, tried = [] } = {}) {
 export const switchNote = (lang, from, to, c) => lang === "vi" ? `↪️ Chuyển sang lệnh dự phòng: ${to} (vì ${from}: ${CAUSE_TXT.vi[c.cause] ?? c.cause})` : `↪️ Switched to fallback: ${to} (${from}: ${CAUSE_TXT.en[c.cause] ?? c.cause})`;
 export const backoffMs = (attempt, base = Number(process.env.AH_BACKOFF_MS ?? 30000)) => Math.min(base * 2 ** attempt, 10 * 60000);
 const sleep0 = (ms) => new Promise((r) => setTimeout(r, ms));
-/** Run with retry/backoff on rate limits, one fresh retry on compaction, then the fallback commands in order on auth/quota/missing.
+/** Index of the next candidate worth trying after `cause`, or -1.
+ * auto = the provider's own default model: only for a refused model, so a quota or login error never changes the model by itself.
+ * After a login error or a missing CLI, other models of that same provider would fail the same way. */
+export function nextCandidate(cmds, i, cause) {
+  for (let n = i + 1; n < cmds.length; n++) {
+    if (cmds[n].auto && cause !== "model") continue;
+    if (["auth", "missing"].includes(cause) && cmds[n].provider && cmds[n].provider === cmds[i].provider) continue;
+    return n;
+  }
+  return -1;
+}
+/** Run with retry/backoff on rate limits, one fresh retry on compaction, then the fallback commands in order on model/auth/quota/missing.
  * attempt(cmd, {resume}) -> {ok:true, value} | {ok:false, out, code, kind}. Throws AgentError when everything failed. */
 export async function runWithFallback(cmds, attempt, { onSwitch = () => {}, onRetry = () => {}, sleep = sleep0, retries = Number(process.env.AH_RATE_RETRIES ?? 3) } = {}) {
   const tried = []; let last = null;
-  for (let i = 0; i < cmds.length; i++) {
+  for (let i = 0; i >= 0 && i < cmds.length;) {
     const cmd = cmds[i]; tried.push(cmd.label);
     let rl = 0, comp = 0;
     for (;;) {
@@ -65,8 +79,9 @@ export async function runWithFallback(cmds, attempt, { onSwitch = () => {}, onRe
       if (last.cause === "compaction" && comp < 1) { comp++; await onRetry(cmd, last, 0); continue; }
       break;
     }
-    if (!last.switchable || i === cmds.length - 1) break;
-    await onSwitch(cmd, cmds[i + 1], last);
+    const next = last.switchable ? nextCandidate(cmds, i, last.cause) : -1;
+    if (next < 0) break;
+    await onSwitch(cmd, cmds[next], last); i = next;
   }
   const e = new AgentError(last); e.tried = tried; throw e;
 }

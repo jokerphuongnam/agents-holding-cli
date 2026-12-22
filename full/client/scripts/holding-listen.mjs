@@ -847,7 +847,7 @@ async function leanModel(kind, issue, stage, prompt, role = null, context = null
   if (runSettings.artifact_policy) context = [context, `ARTIFACT POLICY:\n${JSON.stringify(runSettings.artifact_policy)}`].filter(Boolean).join("\n\n");
   if (localStaff.parent) context = [context, `LOCAL STAFF MANAGER: ${localStaff.parent}`].filter(Boolean).join("\n\n");
   const CM = await import("./providers/command.mjs");
-  const cmds = [{ label: rsv.command ? CM.shortCmd(rsv.command) : rsv.agent, rsv }, ...(rsv.fallback ?? []).map((c) => ({ label: CM.shortCmd(c), rsv: { ...rsv, agent: "command", command: c, binding: { command: c }, model: null, effort: null } }))];
+  const cmds = rsv.chain.map((r) => ({ label: L.candidateLabel(r), provider: r.command ? null : r.agent, auto: !!r.auto, rsv: r }));
   const cliKind = (r) => r.command ? CM.kindOf(r.command) : r.agent;
   const lang = L.getLang(), stp = L.stateDir(homedir(), company);
   try {
@@ -894,6 +894,8 @@ async function leanModelOnce(kind, issue, stage, prompt, role, context, rsv, { s
     const e = new Error(code === "SIGTERM" || code === "SIGKILL" ? `${kind} call timed out (${runTimeoutMs / 60000} min cap)` : `${kind} call exited ${code}`);
     e.agentOut = outTxt(); e.agentCode = code; e.command = `${agent}${model ? ` -m ${model}` : ""}${effort ? ` --effort ${effort}` : ""}`;
     throw e; }
+  if (res.error && !Object.keys(r ?? {}).length && X.classifyAgentError(command ? "command" : agent, res.error, 1).cause === "model") {
+    const e = new Error(`${kind} call refused the model`); e.agentOut = String(res.error); e.agentCode = 1; throw e; } // some CLIs report it and still exit 0
   const sig = L.compactionSignal(outTxt());
   if (sig && (!r || !Object.keys(r).length)) { const e = new Error(`${kind} call lost its context (${sig})`); e.agentOut = `compacted conversation: ${sig}`; e.agentCode = 1; throw e; }
   if (sig) log(`lean ${kind} ${issue}: compaction signal "${sig}" (answer kept; checkpoint saved)`);

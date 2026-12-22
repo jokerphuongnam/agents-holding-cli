@@ -39,6 +39,7 @@ jobs:
           bash tests/client_feature_test.sh
           node full/client/scripts/oauth_test.mjs
           node full/client/scripts/claude_code_test.mjs
+          node full/client/scripts/model_fallback_test.mjs
           node tests/dispatch_errors_test.mjs
           node tests/listener_events_test.mjs
           node tests/workflow_invariant_test.mjs

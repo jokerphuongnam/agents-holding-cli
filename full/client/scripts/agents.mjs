@@ -29,6 +29,24 @@ export const DEFAULT_MODELS = {
   gemini: { text: "gemini-2.5-flash", code: "gemini-2.5-pro" },
   antigravity: { text: null, code: null },
 };
+const FAMILY = { claude: /^(claude|sonnet|opus|haiku|fable)/i, codex: /^(gpt|codex|o\d)/i, grok: /^grok/i, gemini: /^gemini/i };
+/** True when the model name clearly belongs to another vendor's CLI (gpt-5 sent to claude). Antigravity and custom providers host any model. */
+export function foreignModel(agent, model, env = process.env) {
+  if (!model || !FAMILY[agent] || FAMILY[agent].test(model)) return false;
+  if (agent === "claude" && env.ANTHROPIC_BASE_URL) return false; // a gateway may serve any name
+  return Object.values(FAMILY).some((rx) => rx.test(model));
+}
+/** "sonnet,codex/gpt-5,grok" -> ["claude/sonnet","codex/gpt-5","grok"]. A bare name is a model of `provider`; text with a space is a full command. */
+export function parseFallback(value, provider, ids = providerIds()) {
+  if (/^(none|off|-)$/i.test(String(value).trim())) return [];
+  const known = (x) => x === "agy" || ids.includes(x), list = /\s/.test(String(value).trim()) && !/,\s/.test(value) ? [value] : String(value).split(",");
+  return list.map((x) => x.trim()).filter(Boolean).map((x) => {
+    if (/\s/.test(x) || known(x) || (x.includes("/") && known(x.split("/")[0]))) return x;
+    if (!provider) throw new Error(`fallback ${x}: write it as <provider>/<model>`);
+    return `${provider}/${x}`;
+  });
+}
+
 export const CLAUDE_CODE_TOOLS = "Bash,Read,Edit,Write,Grep,Glob,Task";
 
 const cfgPath = (home, company) => join(home, ".config/agents-holding/state", company, "agent.json");
@@ -109,15 +127,31 @@ export function resolveAgent({ env = process.env, cfg = {}, text, role = null, s
   if (!ids.includes(agent)) throw new Error(`provider ${agent}: use ${ids.join("|")}`);
   const pd = provs[agent] ?? {};
   const d = DEFAULT_MODELS[pd.type ?? agent] && !pd.model ? DEFAULT_MODELS[pd.type ?? agent] : { text: pd.textModel ?? pd.model ?? gd.model ?? null, code: pd.model ?? gd.model ?? null };
-  const model = text ? (env.AH_TEXT_MODEL || st.model || stageModel || company.text_model || d.text) : (env.AH_MODEL || st.model || stageModel || company.model || d.code);
+  // A model saved for the previous provider must not follow a provider switch.
+  const own = (m) => (foreignModel(pd.type ?? agent, m, env) ? null : m);
+  const model = text ? (env.AH_TEXT_MODEL || own(st.model) || own(stageModel) || own(company.text_model) || d.text) : (env.AH_MODEL || own(st.model) || own(stageModel) || own(company.model) || d.code);
   // reasoning effort (low|medium|high): AH_EFFORT > staff.<role>.effort > company effort (text_effort for text calls) > codex text default low
   let effort = String(env.AH_EFFORT || st.effort || (text ? company.text_effort || company.effort : company.effort) || gd.effort || (agent === "codex" && text ? "low" : "")).toLowerCase() || null;
   if (effort && !EFFORTS.includes(effort)) effort = null;
-  const bin = env[`AH_${agent.toUpperCase().replace(/-/g, "_")}_BIN`] || (agent === "antigravity" ? env.AH_AGY_BIN : null) || (agent === "grok" ? env.GROK_BIN : null) || pd.bin || (agent === "antigravity" ? "agy" : agent);
+  const binOf = (agent, pd) => env[`AH_${agent.toUpperCase().replace(/-/g, "_")}_BIN`] || (agent === "antigravity" ? env.AH_AGY_BIN : null) || (agent === "grok" ? env.GROK_BIN : null) || pd.bin || (agent === "antigravity" ? "agy" : agent);
   const command = env.AH_AGENT ? null : (st.command || (!st.provider && company.command) || null); // fixed launch command: staff > company default
   const binding = command ? { ...company, ...st, command, model: st.model ?? company.model ?? null, effort: st.effort ?? company.effort ?? null } : null;
-  const fallback = (Array.isArray(st.fallback) ? st.fallback : st.fallback ? [st.fallback] : []).map(String).filter(Boolean); // per-staff fallback commands (agents.jsonc)
-  return { fallback, binding, agent: command ? "command" : agent, model: command ? null : model || null, effort: command ? null : effort, bin, command, providerDef: pd.type ? pd : null };
+  const bin = binOf(agent, pd);
+  const rawFallback = st.fallback ?? company.fallback; // per staff, else company
+  const fallback = (Array.isArray(rawFallback) ? rawFallback : rawFallback ? [rawFallback] : []).map(String).filter(Boolean);
+  const main = { binding, agent: command ? "command" : agent, model: command ? null : model || null, effort: command ? null : effort, bin, command, providerDef: pd.type ? pd : null };
+  // Candidates in order: the configured model, the user's fallback list, then the provider's own default for a refused model.
+  const chain = [main], seen = new Set([`${agent}/${main.model ?? ""}`]);
+  const add = (r, key, auto) => { if (!seen.has(key)) { seen.add(key); chain.push(auto ? { ...r, auto: true } : r); } };
+  for (const f of fallback) {
+    const at = f.indexOf("/"), head = at < 0 ? f : f.slice(0, at), id = head === "agy" ? "antigravity" : head;
+    if (/\s/.test(f) || !ids.includes(id)) { add({ ...main, agent: "command", command: f, binding: { command: f }, model: null, effort: null, providerDef: null }, `$ ${f}`); continue; }
+    const p = provs[id] ?? {}, m = at < 0 ? (DEFAULT_MODELS[p.type ?? id]?.[text ? "text" : "code"] ?? null) : f.slice(at + 1) || null;
+    add({ binding: null, agent: id, model: m, effort, bin: binOf(id, p), command: null, providerDef: p.type ? p : null }, `${id}/${m ?? ""}`);
+  }
+  if (command && binding.model) add({ ...main, binding: { ...binding, model: null } }, "command default", true);
+  if (!command) for (const m of [text ? d.text : d.code, null]) add({ ...main, model: m || null }, `${agent}/${m ?? ""}`, true);
+  return { ...main, fallback, chain };
 }
 
 /** Fields of a fixed-command staff binding; {model} {effort} {cwd} {max_turns} placeholders resolve from them. */
@@ -255,4 +289,6 @@ export function saveDefault(home, role, m) {
   mkdirSync(join(home, ".config/agents-holding"), { recursive: true, mode: 0o700 });
   writeFileSync(defaultsPath(home), JSON.stringify(d, null, 1), { mode: 0o600 });
 }
+/** Short name of one candidate for logs and notes. */
+export const candidateLabel = (r) => r.command ? `${r.command.length > 40 ? r.command.slice(0, 39) + "…" : r.command}${r.auto ? " (default model)" : ""}` : `${r.agent}/${r.model ?? "default"}`;
 export const bindingLabel = (role, m) => m?.command ? `${role} - $ ${m.command.length > 40 ? m.command.slice(0, 39) + "…" : m.command}` : `${role} - ${m?.provider ?? "?"}/${m?.model ?? "default"} - ${m?.effort ?? "default"}`;
