@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { createInterface } from "node:readline";
 
-const DEFAULT_URL = "https://mznrffnvmhmiudvfuquk.supabase.co/functions/v1/mcp";
+export const DEFAULT_URL = "https://mznrffnvmhmiudvfuquk.supabase.co/functions/v1/mcp";
 const VERSION = (() => {
   try {
     return readFileSync(new URL("./VERSION", import.meta.url), "utf8").trim() || "0";

@@ -17,8 +17,8 @@ try {
   assert(profile.includes("/private)?"));
   assert(profile.indexOf("(allow default)") > profile.indexOf("(deny file-write*"));
   const native = nativeConfigs(policy, { home, co: "acme", role: "developer", hookCmd: "hook" });
-  assert(native.claude.permissions.deny.includes(`Read(${other})`));
-  assert(!native.claude.permissions.deny.includes(`Read(${own})`));
+  assert(native.claude.permissions.deny.includes(`Read(/${other})`)); // Claude Code: "//abs" is absolute, "/abs" is project-relative
+  assert(!native.claude.permissions.deny.includes(`Read(/${own})`));
   const env = { AH_COMPANY: "acme", AH_STAFF: "developer", AH_POLICY_CWD: home };
   assert.equal(hookDecision({ tool_name: "Read", tool_input: { file_path: own } }, { home, env }), null);
   assert.equal(hookDecision({ tool_name: "Write", tool_input: { file_path: own } }, { home, env }).hookSpecificOutput.permissionDecision, "deny");

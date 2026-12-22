@@ -20,6 +20,12 @@ Tài liệu này: https://github.com/jokerphuongnam/agents-holding-cli/blob/main
 claude mcp add --transport http --scope user agents-holding https://mznrffnvmhmiudvfuquk.supabase.co/functions/v1/mcp
 ```
 
+Lệnh trên đăng nhập bằng OAuth (gõ `/mcp` trong Claude Code). Nếu đã có key trong Keychain, dùng cầu nối cục bộ để không phải đăng nhập lại; `holding update` và `full/connect.sh` tự làm việc này:
+
+```bash
+node ~/.agents-holding/scripts/sync-agent-clients.mjs --claude
+```
+
 **Codex CLI** (setup installs a tiny Keychain header helper; no shell environment is needed)
 
 ```bash

@@ -7,7 +7,7 @@
 #   included, and add an `agents-holding-owner` MCP server to ~/.grok/config.toml (key via $AGENTS_HOLDING_OWNER_KEY).
 # Also installs a Grok UserPromptSubmit hook (~/.grok/hooks/agents-holding.json -> ah-hook.sh) that answers the deterministic
 #   commands (/staff list, /key list, /jira list ...) instantly WITHOUT a model turn; --no-hook skips it (AH_HOOK=0 disables it live).
-# --claude: also write ~/.claude/commands (Claude Code already lists MCP prompts as /mcp__agents-holding__<name>).
+# --claude: also write ~/.claude/commands (automatic when Claude Code is installed; Claude Code already lists MCP prompts as /mcp__agents-holding__<name>).
 set -euo pipefail
 # >>> ah_kc_guard (canonical: full/lib/kc-guard.sh): macOS `security` resolves the default keychain from $HOME; under a
 # temporary/fake HOME it finds none and pops "keychain not found / restore keychain" dialogs. Pin every *-generic-password
@@ -25,6 +25,8 @@ security() {
 MCP_URL="${AH_MCP_URL:-https://mznrffnvmhmiudvfuquk.supabase.co/functions/v1/mcp}"
 OWNER=""; CLAUDE=""; GEMINI=""; ANTIGRAVITY=""; HOOK=1; DIRS=()
 while [ $# -gt 0 ]; do case "$1" in --owner) OWNER=1;; --claude) CLAUDE=1;; --gemini) GEMINI=1;; --antigravity|--agy) ANTIGRAVITY=1;; --no-hook) HOOK="";; --dir) DIRS+=("$2"); shift;; *) echo "unknown option $1" >&2; exit 2;; esac; shift; done
+# Like Gemini below: refresh Claude Code whenever it is installed (holding update passes no flag).
+if [ -d "$HOME/.claude" ] || command -v claude >/dev/null 2>&1; then CLAUDE=1; fi
 [ ${#DIRS[@]} -gt 0 ] || DIRS=("$HOME/.grok/commands"); [ -n "$CLAUDE" ] && DIRS+=("$HOME/.claude/commands")
 if [ -z "$GEMINI" ] && { [ -f "$HOME/.gemini/settings.json" ] || command -v gemini >/dev/null 2>&1; }; then GEMINI=1; fi
 MARK="<!-- synced by agents-holding (holding setup sync); edits are overwritten -->"
@@ -70,7 +72,7 @@ if [ -n "$GEMINI" ] && [ -d "$HOME/.gemini/commands" ]; then
 fi
 SD_SELF="$(cd "$(dirname "$0")" && pwd)"
 if [ -f "$SD_SELF/sync-agent-clients.mjs" ] && command -v node >/dev/null 2>&1; then
-  SYNC_FLAGS=(); [ -n "$GEMINI" ] && SYNC_FLAGS+=(--gemini); [ -n "$ANTIGRAVITY" ] && SYNC_FLAGS+=(--antigravity)
+  SYNC_FLAGS=(); [ -n "$CLAUDE" ] && SYNC_FLAGS+=(--claude); [ -n "$GEMINI" ] && SYNC_FLAGS+=(--gemini); [ -n "$ANTIGRAVITY" ] && SYNC_FLAGS+=(--antigravity)
   node "$SD_SELF/sync-agent-clients.mjs" ${SYNC_FLAGS[@]+"${SYNC_FLAGS[@]}"} >/dev/null 2>&1 || true
 fi
 if [ -n "$HOOK" ]; then # zero-model path: Grok UserPromptSubmit hook (global; Grok runs it after folder trust)

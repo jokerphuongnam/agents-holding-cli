@@ -32,6 +32,13 @@ for d in "$HOME/.grok/commands" "$HOME/.claude/commands" "$HOME/.codex/prompts" 
   [ -d "$d" ] || continue
   for f in "$d"/*.md; do [ -e "$f" ] || continue; grep -qF "$MARK" "$f" 2>/dev/null && rm -f "$f" || true; done
 done
+# Claude Code: MCP servers that run scripts from ~/.agents-holding, and the synced CEO skill
+if command -v claude >/dev/null 2>&1 && [ -f "$HOME/.claude.json" ]; then
+  grep -qF 'mcp-stdio-bridge.mjs' "$HOME/.claude.json" && claude mcp remove --scope user agents-holding >/dev/null 2>&1 || true
+  grep -qF 'terminal-mcp.mjs' "$HOME/.claude.json" && claude mcp remove --scope user agents-holding-terminal >/dev/null 2>&1 || true
+fi
+SK="$HOME/.claude/skills/agents-holding-ceo/SKILL.md"
+if [ -f "$SK" ] && grep -qF 'synced by agents-holding (sync-agent-clients)' "$SK"; then rm -f "$SK"; rmdir "$(dirname "$SK")" 2>/dev/null || true; fi
 TOML_MARK='# synced by agents-holding (holding setup sync); edits are overwritten'
 if [ -d "$HOME/.gemini/commands" ]; then
   for f in "$HOME/.gemini/commands"/*.toml; do [ -e "$f" ] || continue; grep -qF "$TOML_MARK" "$f" 2>/dev/null && rm -f "$f" || true; done
