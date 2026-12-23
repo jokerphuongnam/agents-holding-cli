@@ -30,9 +30,9 @@ const T = {
    model      fills {model}        effort  fills {effort} (low|medium|high)     max_turns  fills {max_turns}
               an empty field drops "--flag {placeholder}" entirely
    cwd        working dir; empty = the company repo from projects.json (also {cwd})
-   context    staff context = persona + 2-3 skill summaries + habits + language, built per run as a separate file:
+   context    staff context = company rules + persona + matching skills + habits + language, built per run as a separate file:
               "auto" (default): {context}/{context_file} if used, else claude --append-system-prompt-file,
-              codex -c developer_instructions, grok --rules, other CLIs env AH_CONTEXT_FILE; "none"; or a file path
+              codex -c developer_instructions, grok --rules, gemini GEMINI_SYSTEM_MD, agy/ollama in front of the prompt, other CLIs env AH_CONTEXT_FILE; "none"; or a file path
    timeout    seconds before the run is killed (default 900)
    fallback   list tried in order when the model or CLI fails, e.g. ["claude/haiku", "codex/gpt-5", "grok"] (or full commands)
    env        extra environment {"K": "V"} (the server key is never passed)
@@ -54,9 +54,9 @@ const T = {
    model      điền vào {model}     effort  điền vào {effort} (low|medium|high)     max_turns  điền vào {max_turns}
               trường để trống sẽ bỏ luôn cặp "--flag {placeholder}"
    cwd        thư mục làm việc; để trống = repo của công ty trong projects.json (cũng là {cwd})
-   context    ngữ cảnh nhân viên = persona + 2-3 tóm tắt skill + thói quen + ngôn ngữ, tạo riêng mỗi lần chạy thành file riêng:
+   context    ngữ cảnh nhân viên = quy ước công ty + persona + skill phù hợp + thói quen + ngôn ngữ, tạo riêng mỗi lần chạy thành file riêng:
               "auto" (mặc định): {context}/{context_file} nếu có, nếu không thì claude --append-system-prompt-file,
-              codex -c developer_instructions, grok --rules, CLI khác qua biến môi trường AH_CONTEXT_FILE; "none"; hoặc đường dẫn file
+              codex -c developer_instructions, grok --rules, gemini GEMINI_SYSTEM_MD, agy/ollama đặt trước prompt, CLI khác qua biến môi trường AH_CONTEXT_FILE; "none"; hoặc đường dẫn file
    timeout    số giây trước khi dừng lần chạy (mặc định 900)
    fallback   danh sách thử lần lượt khi model hoặc CLI lỗi, ví dụ ["claude/haiku", "codex/gpt-5", "grok"] (hoặc cả câu lệnh)
    env        biến môi trường thêm {"K": "V"} (khóa server không bao giờ được truyền)

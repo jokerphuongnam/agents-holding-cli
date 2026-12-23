@@ -40,6 +40,7 @@ jobs:
           node full/client/scripts/oauth_test.mjs
           node full/client/scripts/claude_code_test.mjs
           node full/client/scripts/model_fallback_test.mjs
+          node full/client/scripts/staff_context_test.mjs
           node tests/dispatch_errors_test.mjs
           node tests/listener_events_test.mjs
           node tests/workflow_invariant_test.mjs

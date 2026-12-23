@@ -12,7 +12,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { homedir, hostname } from "node:os";
 import { basename, join, resolve } from "node:path";
 import * as L from "./lean.mjs";
-import { enrichBriefWithPackSkills, enrichBriefWithLocalSkills } from "./pack-skills.mjs";
+import { loadStaffBrief, localStaffContext } from "./staff-context.mjs";
 import * as P from "./providers/index.mjs";
 import * as R from "./registry.mjs";
 import * as X from "./resilience.mjs";
@@ -829,23 +829,10 @@ async function leanModel(kind, issue, stage, prompt, role = null, context = null
     // stage owner. A server stage model may belong to an old provider (for
     // example Grok) after this company has moved its staff to Codex.
     stageModel: kind === "habits" ? null : stageModels[stage] ?? null });
-  const localStaff = rsv.binding ?? {};
-  if (localStaff.skills?.length) context = [context, `LOCAL STAFF SKILLS (${role}): ${localStaff.skills.map((s) => typeof s === "string" ? s : `${s.provider ?? "local"}/${s.name ?? s.id ?? "skill"}`).join(", ")}`].filter(Boolean).join("\n\n");
-  if (localStaff.skills?.length) {
-    const skillText = localStaff.skills.map((s) => typeof s === "string" ? { provider: "local", name: s } : s).map((s) => {
-      if (s.provider !== "local" || !s.name) return null;
-      for (const visibility of ["public", "private", "dependencies"]) {
-        try { const p = join(repo, ".agents", "custom", "skills", visibility, s.name, "SKILL.md"); if (existsSync(p)) return `${s.name}: ${readFileSync(p, "utf8").slice(0, 4000)}`; } catch {}
-      }
-      return `${s.name}: local skill file not found`;
-    }).filter(Boolean);
-    if (skillText.length) context = [context, `LOCAL SKILL CONTENT:\n${skillText.join("\n\n")}`].filter(Boolean).join("\n\n");
-  }
-  if (localStaff.description) context = [context, `LOCAL STAFF DESCRIPTION (${role}): ${typeof localStaff.description === "string" ? localStaff.description : JSON.stringify(localStaff.description)}`].filter(Boolean).join("\n\n");
-  if (localStaff.responsibilities?.length) context = [context, `LOCAL STAFF RESPONSIBILITIES (${role}): ${localStaff.responsibilities.join("; ")}`].filter(Boolean).join("\n\n");
+  // Read from the merged staff config, not rsv.binding: that is null unless the staff runs a fixed command.
+  if (role) context = [context, localStaffContext(role, { ...(localCfg.staff ?? {}), ...repoStaff }[role], repo)].filter(Boolean).join("\n\n") || null;
   if (runSettings.language?.rule) context = [context, `LANGUAGE AND ARTIFACT POLICY:\n${runSettings.language.rule}`].filter(Boolean).join("\n\n");
   if (runSettings.artifact_policy) context = [context, `ARTIFACT POLICY:\n${JSON.stringify(runSettings.artifact_policy)}`].filter(Boolean).join("\n\n");
-  if (localStaff.parent) context = [context, `LOCAL STAFF MANAGER: ${localStaff.parent}`].filter(Boolean).join("\n\n");
   const CM = await import("./providers/command.mjs");
   const cmds = rsv.chain.map((r) => ({ label: L.candidateLabel(r), provider: r.command ? null : r.agent, auto: !!r.auto, rsv: r }));
   const cliKind = (r) => r.command ? CM.kindOf(r.command) : r.agent;
@@ -975,10 +962,10 @@ async function leanRunInner(p, na, depth, vis) {
   stageModels = { ...stageModels, ...Object.fromEntries([[na.stage, na.model ?? null], ...(na.chain ?? []).map((c) => [c.stage, c.model ?? null])].filter(([, m]) => m)) }; // single source = server STAGE_OWNERS; cached for runs without it
   const habits = L.loadHabits(homedir(), company);
   vis.briefs ??= {};
-  const brief = async (role) => { // persona + 2 relevant own skills, summaries only (~1.5k tokens max), once per role per run
+  const brief = async (role) => { // company rules + full persona + the relevant skills, once per role per run
     if (!role || process.env.AH_BRIEF === "0") return null;
-    if (!(role in vis.briefs)) { try { vis.briefs[role] = await mcp("staff_brief", { company, role, text: `${iss.summary}\n${iss.description}`.slice(0, 2000), max_skills: 2 }); } catch (e) { log(`staff_brief ${role} failed: ${e.message}`); vis.briefs[role] = null; } }
-    return enrichBriefWithLocalSkills(company, role, enrichBriefWithPackSkills(company, role, vis.briefs[role]));
+    if (!(role in vis.briefs)) vis.briefs[role] = await loadStaffBrief({ mcp, company, role, text: `${iss.summary}\n${iss.description}`.slice(0, 2000), warn: (m) => log(m), briefOptional: true }); // throws without the company rules
+    return vis.briefs[role];
   };
   const say = async (staff, t0, kind = null) => { const t = staff === false ? t0 : `${L.staffTag(staff)} ${t0}`; // every comment: [agent-holding] [<staff name>] ...
     if (dryJira && !jira) return log(`JIRA (dry): comment ${issue} "${t.slice(0, 160).replace(/\n/g, " ")}"`);

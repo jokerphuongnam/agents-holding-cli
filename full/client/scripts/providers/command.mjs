@@ -39,6 +39,9 @@ export function render(cmd, { prompt = "", context = "", role = "staff", cwd = p
   const d = dir ?? mkdtempSync(join(tmpdir(), "ah-cmd-"));
   const file = (name, body) => { const f = join(d, name); writeFileSync(f, body, { mode: 0o600 }); return f; };
   const ctx = b.context === "none" ? "" : b.context && b.context !== "auto" ? (() => { try { return readFileSync(b.context, "utf8"); } catch { throw new Error(`context file not readable: ${b.context}`); } })() : context;
+  // agy and ollama have no system-prompt option and ignore our env file: the context goes in front of the task instead.
+  const inline = !!ctx && ["antigravity", "ollama"].includes(kindOf(cmd)) && !/\{context(_file)?\}/.test(cmd);
+  if (inline) prompt = `${ctx}\n\n# Task\n${prompt}`;
   let used = false, ctxUsed = false, ctxFile = null;
   const val = { role, model: b.model ?? "", effort: b.effort ?? "", cwd, max_turns: b.max_turns ? String(b.max_turns) : "" };
   const out = [];
@@ -83,7 +86,7 @@ export function render(cmd, { prompt = "", context = "", role = "staff", cwd = p
       : [kind === "grok" ? "--reasoning-effort" : "--effort", String(b.effort)]);
   }
   if (used && out.some((a) => a.length > 200000)) throw new Error("prompt too long for {prompt}: use {prompt_file} or stdin (no placeholder)");
-  return { bin: w[0], args: out, stdin: used ? null : prompt, kind, env, contextVia: !ctx ? "none" : ctxUsed ? "placeholder" : { claude: "--append-system-prompt-file", codex: "-c developer_instructions", grok: "--rules", gemini: "env GEMINI_SYSTEM_MD" }[kind] ?? "env AH_CONTEXT_FILE", cwd: b.cwd || cwd };
+  return { bin: w[0], args: out, stdin: used ? null : prompt, kind, env, contextVia: !ctx ? "none" : ctxUsed ? "placeholder" : { claude: "--append-system-prompt-file", codex: "-c developer_instructions", grok: "--rules", gemini: "env GEMINI_SYSTEM_MD", antigravity: "in front of the prompt", ollama: "in front of the prompt" }[kind] ?? "env AH_CONTEXT_FILE", cwd: b.cwd || cwd };
 }
 
 export function parseOut(kind, stdout, model = null) {
