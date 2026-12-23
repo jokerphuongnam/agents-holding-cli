@@ -13,6 +13,8 @@ import { resolveCompany, localCompanies, fromCwd } from "./company.mjs";
 import { packSkillsCover } from "./pack-skills.mjs";
 import { loadStaffBrief } from "./staff-context.mjs";
 import { readFileSync as readFileSync_AH } from "node:fs";
+import { attachmentBlock, attachmentsForTask, pathsOf } from "./jira-attachments.mjs";
+import { load as loadReg } from "./registry.mjs";
 import { staffingRecovery } from "./dispatch-errors.mjs";
 const AH_CLIENT_VERSION = (() => { try { return readFileSync_AH(new URL("./VERSION", import.meta.url), "utf8").trim(); } catch { return "0"; } })();
 // Nested staff dispatches run in the same local CLI environment. Keep the
@@ -67,13 +69,16 @@ if (!process.argv.includes("--proceed")) {
     }
   }
 }
+// The issues named in the task: their attachments are downloaded here, because a staff run has no Jira access of its own.
+const filesFor = (text, root) => attachmentsForTask(text, { company, root, boards: (() => { try { return (loadReg(homedir())?.projects ?? []).flatMap((p) => p.boards ?? []); } catch { return []; } })(), warn: (m) => console.error(`[${staff}] ${m}`) });
 const briefFor = (text) => loadStaffBrief({ mcp, company, role: staff, text, warn: (m) => console.error(`[${staff}] ${m}`) });
 if (flag("--batch")) { const parts = task.split(";;").map((x) => x.trim()).filter(Boolean); let bb;
   try { bb = await briefFor(parts.join("\n")); }
   catch (e) { console.error(`[staff brief unavailable] ${e.message}\nNo staff was dispatched because the company rules and role brief could not be loaded.`); process.exit(5); }
   let batchRepo;
   try { batchRepo = repoFor(company); } catch (e) { console.error(`[staff dispatch blocked] ${e.message}`); process.exit(6); }
-  const rs = await runBatch(parts.map((t) => ({ role: staff, kind: "code", task: t })), { company, cwd: batchRepo, noTools: false, context: L.contextOf({ brief: bb, lang, company, repo: batchRepo }), system: "Use the available tools only when the task requires them; answer the task yourself." });
+  const bf = await filesFor(task, batchRepo), withFiles = (t) => [t, attachmentBlock(bf.filter((f) => new RegExp(`\\b${f.key}\\b`).test(t)))].filter(Boolean).join("\n\n");
+  const rs = await runBatch(parts.map((t) => ({ role: staff, kind: "code", task: withFiles(t) })), { company, attachments: pathsOf(bf), cwd: batchRepo, noTools: false, context: L.contextOf({ brief: bb, lang, company, repo: batchRepo }), system: "Use the available tools only when the task requires them; answer the task yourself." });
   rs.forEach((x, n) => console.log(`${n + 1}. ${S.renderShort(x)}`)); process.exit(rs.some((x) => x.status === "blocked") ? 1 : 0); }
 let b;
 try { b = await briefFor(task); }
@@ -98,11 +103,12 @@ function repoFor(co) {
 }
 let repo;
 try { repo = repoFor(company); } catch (e) { console.error(`[staff dispatch blocked] ${e.message}`); process.exit(6); }
-const r = await runStaff({ company, role: staff, kind: "code", noTools: false, cwd: repo,
+const att = await filesFor(task, repo);
+const r = await runStaff({ company, attachments: pathsOf(att), role: staff, kind: "code", noTools: false, cwd: repo,
   schema: { type: "object", properties: { summary: { type: "string" }, steps: { type: "array", items: { type: "string" } }, tests: { type: "string" }, changed_files: { type: "array", items: { type: "string" } } }, required: ["summary", "steps", "tests", "changed_files"], additionalProperties: false },
   system: `Use repository tools when the task requires inspection or changes. The registered interactive terminal is company-scoped. This run belongs to company ${company} and repo ${repo}; never inspect, list, or use another company's staff or terminals. The terminal is for QC/check commands and launching subagents with 'holding staff run', not for direct Git or implementation commands. All subagent roles available for this company may be dispatched according to the task; do not restrict dispatch to QC. List only this company's sessions with 'holding terminal status --company ${shellQuote(company)} --repo ${shellQuote(repo)}', then dispatch with 'holding terminal dispatch --company ${shellQuote(company)} --repo ${shellQuote(repo)} <session-id> "<command>"'. Wait for completion and capture the terminal output; never redispatch a command while it is busy. Do not register, unregister, or close a terminal unless the user explicitly asks. Follow the task exactly; do not modify files for a read-only review.`,
   context: L.contextOf({ brief: b, lang, company, repo }),
-  prompt: task, continue: flag("--continue") ? true : flag("--new") ? false : undefined });
+  prompt: [task, attachmentBlock(att)].filter(Boolean).join("\n\n"), continue: flag("--continue") ? true : flag("--new") ? false : undefined });
 for (const note of r.switched ?? []) console.error(`[${staff}] ${note}`);
 const tag = `${staff} - ${r.provider} · ${r.model ?? "default"} - ${r.effort ?? "default"}`;
 if (flag("--json")) { console.log(JSON.stringify({ staff, company, provider: r.provider, model: r.model, effort: r.effort, result: r.result ?? r.text, error: r.error, switched: r.switched })); process.exit(r.error ? 1 : 0); }

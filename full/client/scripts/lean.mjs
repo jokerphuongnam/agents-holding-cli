@@ -1,3 +1,4 @@
+import { attachmentBlock, downloadAttachments } from "./jira-attachments.mjs";
 import "./kc-guard.mjs"; // pin keychain calls to the real login keychain (never a dialog under a fake HOME)
 // Lean runner for holding-listen (token saving, default; AH_LEAN=0 = legacy agent-driven runs).
 // Scripts do everything deterministic: read the Jira issue (REST), record artifacts, advance stages, Jira comments,
@@ -116,6 +117,7 @@ export const QC_DIAGNOSIS_SYSTEM = "You are an evidence-first QC diagnostician. 
 export function adfText(n) {
   if (!n) return ""; if (typeof n === "string") return n;
   if (n.type === "text") return n.text ?? "";
+  if (n.type === "media" || n.type === "mediaInline") return n.attrs?.alt ? `[attachment: ${n.attrs.alt}]\n` : ""; // where the file sits in the text
   const inner = (n.content ?? []).map(adfText).join(n.type === "doc" || n.type === "bulletList" || n.type === "orderedList" ? "\n" : "");
   return ["paragraph", "heading", "listItem"].includes(n.type) ? inner + "\n" : n.type === "hardBreak" ? "\n" : inner;
 }
@@ -125,7 +127,7 @@ export function compactIssue(j, max = { desc: 1500, comments: 4, comment: 400 })
   const f = j?.fields ?? {};
   const comments = (f.comment?.comments ?? []).map((c) => ({ who: c.author?.displayName ?? "?", t: clip(adfText(c.body), max.comment) }))
     .filter((c) => c.t && !isAgentText(c.t)).slice(-max.comments);
-  return { summary: f.summary ?? "", description: clip(adfText(f.description), max.desc), issueType: f.issuetype?.name ?? "", comments };
+  return { summary: f.summary ?? "", description: clip(adfText(f.description), max.desc), issueType: f.issuetype?.name ?? "", comments, ...(f.attachment?.length ? { attachment: f.attachment } : {}) };
 }
 /** Up to n repo files whose path matches words of the task (cheap file hints; whole list if the repo is tiny). */
 export function fileHints(files, text, n = 8) {
@@ -186,7 +188,7 @@ export function feedbackOf(na) {
   return null;
 }
 const issueBlock = (iss) => [`${iss.issueType || "Work item"} ${iss.key}: ${iss.summary}`, iss.description && `Description:\n${iss.description}`,
-  iss.comments?.length && `Comments:\n${iss.comments.map((c) => `- ${c.who}: ${c.t}`).join("\n")}`].filter(Boolean).join("\n");
+  iss.comments?.length && `Comments:\n${iss.comments.map((c) => `- ${c.who}: ${c.t}`).join("\n")}`, attachmentBlock(iss.files)].filter(Boolean).join("\n");
 export function textPrompt(iss, o = {}) {
   return [issueBlock(iss), o.context && `Project: ${o.context}`, o.prevPlan && `Current plan:\n${o.prevPlan}`, o.feedback && `User feedback: ${o.feedback}`,
     o.allowQuestion ? "If something essential is unclear, return {\"question\": \"...\"}. Otherwise return {\"plan\": \"...\"}." : "Return {\"plan\": \"...\"}.",
@@ -367,7 +369,8 @@ export function jiraClient(cfg, { dry, log }) {
     }
     if (!r.ok) { if (r.status === 401 || r.status === 403) throw new Error(`JIRA_AUTH_EXPIRED: Jira rejected the listener credentials (HTTP ${r.status}). Run \`holding jira connect --switch\` to refresh OAuth, then \`holding listener restart\`.`); throw new Error(`Jira ${m} ${path.split("?")[0]} -> ${r.status}`); } return r.status === 204 ? null : r.json(); };
   return {
-    async issue(key) { return req("GET", `/issue/${encodeURIComponent(key)}?fields=summary,description,comment,issuetype`); },
+    async issue(key) { return req("GET", `/issue/${encodeURIComponent(key)}?fields=summary,description,comment,issuetype,attachment`); },
+    async attachments(list, dir) { return downloadAttachments(list, dir, { jira: cfg?.jira ?? `${site}/rest/api/3`, auth, refreshAuth: cfg?.refreshAuth }); },
     async search(jql, fields = ["status", "updated"]) { const j = await req("POST", "/search/jql", { jql, fields, maxResults: 50 }); return j?.issues ?? []; },
     async meta(key) { const j = await req("GET", `/issue/${encodeURIComponent(key)}?fields=labels,components`); return { labels: j.fields?.labels ?? [], components: (j.fields?.components ?? []).map((c) => c.name) }; },
     async staffLabel(key, role, jiraUser = null) { // replace the previous staff:<role> label (null = remove)

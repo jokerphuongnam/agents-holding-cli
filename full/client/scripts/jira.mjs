@@ -12,6 +12,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { adfText, jiraToken, WORK_LABEL, isAgentText } from "./lean.mjs";
 import { load as loadReg } from "./registry.mjs";
+import { attachmentDir, downloadAttachments } from "./jira-attachments.mjs";
 import { readFileSync as readFileSync_AH } from "node:fs";
 import { planBoardLayout, verifyBoardLayout, oneStatusPerColumnLayout, privateColumnsPayload, boardColumnSignature, currentPrivateColumns, applyBoardLayout } from "./jira-columns.mjs";
 import { requestWithAccountPool } from "./jira-account-pool.mjs";
@@ -105,14 +106,16 @@ export async function board(req, key, now = Date.now(), env = process.env) {
       return [`needs-hire (${h.length}): ${h.map((r) => r.key).join(", ") || "none"}${h.length ? "  -> /staff add <role>, then it resumes" : ""}`,
         `needs-decision (${d.length}): ${d.map((r) => r.key).join(", ") || "none"}${d.length ? "  -> reply 1/2/3 on the card" : ""}`]; })()].join("\n");
 }
-export async function task(req, key, { state = {}, usage = null } = {}) {
-  const j = await req("GET", `/issue/${encodeURIComponent(key)}?fields=${F},description,comment`); const f = j.fields ?? {}; const r = row(j);
-  const cm = (f.comment?.comments ?? []).slice(-5).map((c) => `  ${ago(c.created)}  ${clip(c.author?.displayName ?? "?", 18)}${isAgentText(adfText(c.body)) ? " (agent)" : ""}: ${clip(adfText(c.body), 220)}`);
+export async function task(req, key, { state = {}, usage = null, full = false, files = null } = {}) {
+  const j = await req("GET", `/issue/${encodeURIComponent(key)}?fields=${F},description,comment,attachment`); const f = j.fields ?? {}; const r = row(j);
+  const att = f.attachment?.length ? (files ? await files(f.attachment) : f.attachment.map((x) => ({ name: x.filename, error: "not downloaded" }))) : [];
+  const long = (s, n) => full ? String(s ?? "").trim() : clip(s, n);
+  const cm = (f.comment?.comments ?? []).slice(full ? -30 : -5).map((c) => `  ${ago(c.created)}  ${clip(c.author?.displayName ?? "?", 18)}${isAgentText(adfText(c.body)) ? " (agent)" : ""}: ${long(adfText(c.body), 220)}`);
   const tk = usage ?? state.tokens;
   return [`${key}  ${r.title}`, `column: ${r.column}${r.working ? "  ⚙ agent-working" : ""}   assignee: ${r.who}   updated: ${ago(r.updated)}`,
     `branch: ${state.branch ?? "-"}${state.commit ? ` @ ${state.commit}` : ""}`,
     `tokens: ${tk ? (typeof tk === "object" ? `${tk.input ?? 0} in / ${tk.output ?? 0} out / ${tk.cached ?? 0} cached (${tk.runs ?? "?"} runs)` : tk) : "-"}`,
-    `\ndescription:\n  ${clip(adfText(f.description), 600) || "-"}`, `\nrecent comments:`, ...(cm.length ? cm : ["  (none)"])].join("\n");
+    `\ndescription:\n  ${long(adfText(f.description), 600) || "-"}`, ...(att.length ? [`\nattachments (${att.length}; open these local files to see them):`, ...att.map((x) => `  ${x.name}: ${x.path ?? x.error}`)] : []), `\nrecent comments:`, ...(cm.length ? cm : ["  (none)"])].join("\n");
 }
 export async function create(req, key, title, desc) {
   if (!title) throw new Error('usage: holding jira add "title" [description]');
@@ -166,17 +169,17 @@ export async function main(argv, { home = homedir(), cwd = process.cwd(), fetchF
   const cmd = a.shift();
   const keyOf = (k) => String(k ?? "").toUpperCase();
   const b = () => pickBoard(loadReg(home) ?? { projects: [] }, cwd, project, (() => { const i = process.argv.indexOf("--company"); return i >= 0 ? process.argv[i + 1] : null; })());
-  let req;
+  let req, access;
   if (token) {
     // Unit-test / injected token path (Basic against site in jira.json or placeholder).
     let cfg; try { cfg = JSON.parse(readFileSync(join(home, ".config/agents-holding/jira.json"), "utf8")); }
     catch { cfg = { site: "https://example.atlassian.net", email: "t@example.com", keychain_service: "test" }; }
-    req = client(cfg, fetchFn, token);
+    req = client(cfg, fetchFn, token); access = { jira: `${cfg.site.replace(/\/$/, "")}/rest/api/3`, auth: () => "Basic " + Buffer.from(`${cfg.email}:${typeof token === "function" ? token() : token}`).toString("base64") };
   } else {
     // Lazy: OAuth (or API-token fallback). Opens the browser only when nothing is stored yet.
     const board = b();
     const A = auth ?? await (await import("./attach.mjs")).atlassian(home, { site: board.site });
-    req = client(A, fetchFn);
+    req = client(A, fetchFn); access = A;
   }
   switch (cmd) {
     case "columns": {
@@ -267,9 +270,9 @@ export async function main(argv, { home = homedir(), cwd = process.cwd(), fetchF
     }
     case "list": return out(await tasks(req, b().project_key, a.join(" ")));
     case "board": { const { listenerWarning } = await import("./lean.mjs"); const w = listenerWarning(); if (w) console.log(w + "\n"); return out(await board(req, b().project_key)); }
-    case "show": { const k = keyOf(a[0]); if (!k) throw new Error("usage: holding jira show KEY"); let st = {}, bd = {};
+    case "show": { const full = a.includes("--full"); if (full) a.splice(a.indexOf("--full"), 1); const k = keyOf(a[0]); if (!k) throw new Error("usage: holding jira show KEY"); let st = {}, bd = {};
       try { bd = pickBoard(loadReg(home), cwd, k.split("-")[0]); st = JSON.parse(readFileSync(join(home, ".config/agents-holding/state", bd.company ?? "-", `${k}.json`), "utf8")); } catch {}
-      return out(await task(req, k, { state: st, usage: fetchFn === fetch && bd.company ? await serverUsage(bd.company, k) : null })); }
+      return out(await task(req, k, { full, files: (l) => downloadAttachments(l, attachmentDir(k, { root: bd.path && existsSync(bd.path) ? bd.path : null, cwd, home }), access, { fetchFn }), state: st, usage: fetchFn === fetch && bd.company ? await serverUsage(bd.company, k) : null })); }
     case "add": return out(await create(req, b().project_key, a[0], a.slice(1).join(" ")));
     case "move": return out(await move(req, keyOf(a[0]), a.slice(1).join(" ")));
     case "comment": return out(await comment(req, keyOf(a[0]), a.slice(1).join(" ")));
@@ -284,6 +287,6 @@ export async function main(argv, { home = homedir(), cwd = process.cwd(), fetchF
         else throw new Error(`unknown jira edit option: ${x}`); }
       return out(await edit(req, k, o)); }
   }
-  throw new Error('usage: holding jira list [column] | show KEY | board | add "title" [desc] | move KEY <column> | comment KEY "text" | edit KEY [options]  [--project KEY]');
+  throw new Error('usage: holding jira list [column] | show KEY [--full] | board | add "title" [desc] | move KEY <column> | comment KEY "text" | edit KEY [options]  [--project KEY]');
 }
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) main(process.argv.slice(2)).catch((e) => { console.error(e.message); process.exit(1); });

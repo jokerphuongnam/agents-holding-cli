@@ -3,6 +3,7 @@
 // projects.json settings.agent (holding project add --agent A), else grok. `holding company set agent <grok|claude|codex|gemini|antigravity> [--model M] [--text-model M]` writes agent.json.
 // Models: AH_MODEL / AH_TEXT_MODEL override everything.
 // Every call stays tool-light and MCP-free (the runner talks to the server itself), one fresh session, JSON result + token usage.
+import { imagesOf } from "./jira-attachments.mjs";
 import { loadJsonc, writeJsonc } from "./staff-config.mjs";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -163,13 +164,14 @@ export function staffRuntime({ env = process.env, cfg = {}, role, text = true, s
   if (r.command) return `$ ${r.command.length > 40 ? r.command.slice(0, 39) + "…" : r.command} (${r.binding?.model ?? "default"} - ${r.binding?.effort ?? "default"})`;
   return `${r.model ?? `${r.agent} default`} - ${r.effort ?? "default"}`;
 }
-export function claudeArgs({ model, text, prompt, schema, system, codeTools = CLAUDE_CODE_TOOLS, maxTurns, effort, context, mcpServers = {} }) {
+export function claudeArgs({ model, text, prompt, schema, system, codeTools = CLAUDE_CODE_TOOLS, maxTurns, effort, context, mcpServers = {}, files = [] }) {
   if (!text && !maxTurns) maxTurns = Math.max(5, Number(process.env.AH_CODE_MAX_TURNS) || 25);
   return ["-p", ...(maxTurns ? ["--max-turns", String(maxTurns)] : []), "--output-format", "json", "--no-session-persistence", "--strict-mcp-config", "--mcp-config", JSON.stringify({ mcpServers }), "--disable-slash-commands",
-    "--permission-mode", "bypassPermissions", "--tools", text ? "" : codeTools,
+    "--permission-mode", "bypassPermissions", "--tools", text ? (files.length ? "Read" : "") : codeTools,
     ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(system ? ["--system-prompt", system] : []), ...(context ? ["--append-system-prompt", context] : []), ...(schema ? ["--json-schema", JSON.stringify(schema)] : []), "--", prompt];
 }
-export function codexArgs({ model, text, prompt, schemaFile, system, effort, context }) {
+export function codexArgs({ model, text, prompt, schemaFile, system, effort, context, files = [] }) {
+  const images = imagesOf(files).flatMap((f) => ["--image", f]);
   // Holding's local policy is the authority for staff access.  Codex's
   // workspace-write seatbelt can reject managed macOS company repos before
   // the worker even starts (sandbox_apply: Operation not permitted).  Use
@@ -177,11 +179,11 @@ export function codexArgs({ model, text, prompt, schemaFile, system, effort, con
   // by the generated Holding policy/native wrapper. Text-only stages remain
   // read-only.
   return ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "-s", text ? "read-only" : "danger-full-access", "--output-schema", schemaFile,
-    ...(model ? ["-m", model] : []), ...(effort || text ? ["-c", `model_reasoning_effort="${effort ?? "low"}"`] : []), ...(context || system ? ["-c", `developer_instructions=${JSON.stringify([system, context].filter(Boolean).join("\n\n"))}`] : []), prompt];
+    ...(model ? ["-m", model] : []), ...(effort || text ? ["-c", `model_reasoning_effort="${effort ?? "low"}"`] : []), ...(context || system ? ["-c", `developer_instructions=${JSON.stringify([system, context].filter(Boolean).join("\n\n"))}`] : []), ...(images.length ? [...images, "--"] : []), prompt]; // --image takes several values: "--" keeps the prompt out of them
 }
-export function geminiArgs({ model, text, prompt, system }) {
+export function geminiArgs({ model, text, prompt, system, dirs = [] }) {
   const fullPrompt = system ? `${system}\n\n${prompt}` : prompt;
-  return ["-p", fullPrompt, "--output-format", "json", ...(model ? ["--model", model] : []), ...(text ? [] : ["--approval-mode", "yolo"])];
+  return ["-p", fullPrompt, "--output-format", "json", ...(model ? ["--model", model] : []), ...dirs.flatMap((d) => ["--include-directories", d]), ...(text ? [] : ["--approval-mode", "yolo"])];
 }
 export function antigravityArgs({ model, text, prompt, system }) {
   const fullPrompt = system ? `${system}\n\n${prompt}` : prompt;

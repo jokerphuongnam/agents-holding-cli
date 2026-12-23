@@ -23,7 +23,7 @@ export default {
     // Codex/OpenAI strict JSON Schema requires every property at every object
     // level to be listed in `required`; repair nested schemas too, not only root.
     writeFileSync(schemaFile, JSON.stringify(strictCodexSchema(o.schema)));
-    const args = codexArgs({ model: o.model, effort: o.effort, text: o.text, prompt: o.prompt, schemaFile, system: o.system, context: o.context });
+    const args = codexArgs({ model: o.model, effort: o.effort, text: o.text, prompt: o.prompt, schemaFile, system: o.system, context: o.context, files: o.files });
     const exitCode = await ctx.spawn(args, { bin: o.bin, env: { ...process.env, CODEX_HOME: leanCodexHome(homedir()) } });
     const p = parseCodex(ctx.stdout(), o.model); return { result: p.result, usage: p.usage, error: p.error, exitCode };
   },

@@ -6,12 +6,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url)), home = mkdtempSync(join(tmpdir(), "ah-ctx-")), repo = join(home, "repo"), bin = join(home, "bin"), log = join(home, "calls.json");
 const long = (tag, n) => `${tag}-START ${"x".repeat(n)} ${tag}-END`;
 const down = new Set(), calls = [];
-const srv = createServer((req, res) => { let b = ""; req.on("data", (d) => (b += d)); req.on("end", () => {
+const srv = createServer((req, res) => { let b = "";
+  if (req.url.includes("/attachment/content/")) return res.end("ATTACHED-SPEC-BODY");
+  if (req.url.includes("/issue/KAN-7")) { assert.match(req.headers.authorization, /^Basic /); return res.end(JSON.stringify({ fields: { attachment: [{ id: "9", filename: "spec.txt", size: 18, mimeType: "text/plain" }, { id: "8", filename: "shot.png", size: 18, mimeType: "image/png" }] } })); } req.on("data", (d) => (b += d)); req.on("end", () => {
   const { params: { name, arguments: a } } = JSON.parse(b); calls.push(name);
   const data = {
     staffing_check: { kind: "ok" },
@@ -52,6 +54,17 @@ console.log(${JSON.stringify(JSON.stringify(r))})`, { mode: 0o755 });
     const r = await run(staff, args), at = `${cli} ${JSON.stringify(staff)} ${args.join(" ")}`;
     if (args.length === 1) assert.equal(r.code, 0, `${at}: ${r.out}`); assert.equal(r.runs.length, 1, at); assert.equal(r.runs[0].cli, cli, at);
     const got = channel[cli](r.runs[0]); for (const w of WANT) assert.ok(got.includes(w), `${at}: missing ${w}`);
+  }
+  // The attachments of a Jira issue named in the task come along; a plain task asks Jira nothing.
+  const cfgDir = join(home, ".config/agents-holding"); mkdirSync(cfgDir, { recursive: true });
+  const site = `http://127.0.0.1:${srv.address().port}`; writeFileSync(join(cfgDir, "jira.json"), JSON.stringify({ site, email: "a@b.c", keychain_service: "ah-jira-test" }));
+  writeFileSync(join(cfgDir, "projects.json"), JSON.stringify({ version: 1, projects: [{ name: "r", path: repo, boards: [{ site, project_key: "KAN", company: "acme" }] }] }));
+  // A stand-in Keychain for this test process only (kc-guard.mjs otherwise refuses keychain access under a fake HOME).
+  writeFileSync(join(home, "kc.mjs"), 'import cp from "node:child_process"; import { syncBuiltinESMExports } from "node:module"; const o = cp.execFileSync; cp.execFileSync = (f, a, ...r) => { if (f !== "security") return o(f, a, ...r); if (a.includes("ah-jira-test")) return "tok"; throw new Error("not found"); }; cp.__ahKcGuard = true; syncBuiltinESMExports();');
+  env.NODE_OPTIONS = `--import=${pathToFileURL(join(home, "kc.mjs")).href}`;
+  for (const args of [["Fix KAN-7"], ["Fix KAN-7;;Check KAN-7", "--batch"]]) {
+    const x = await run({ provider: "codex" }, args), a = x.runs[0].args, p = a.at(-1), shot = join(".agents/cache/tickets/KAN-7/attachments/8-shot.png");
+    assert.ok(p.includes("ATTACHED-SPEC-BODY") && p.includes(shot), x.out + p); assert.ok(a[a.indexOf("--image") + 1].endsWith(shot)); assert.equal(a.at(-2), "--");
   }
   // A failed full text falls back to the summary and says so; missing rules stop the run.
   down.add("get_skill"); down.add("get_role"); let r = await run({ provider: "codex" });

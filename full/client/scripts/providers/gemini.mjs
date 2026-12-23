@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { geminiArgs, parseGemini } from "../agents.mjs";
+import { outsideCopies } from "../jira-attachments.mjs";
 
 export default {
   id: "gemini",
@@ -37,10 +38,12 @@ export default {
       writeFileSync(sysFile, sysParts.join("\n\n") + "\n", { mode: 0o600 });
       env.GEMINI_SYSTEM_MD = sysFile;
     }
+    const att = outsideCopies(o.files, o.prompt);
     const args = geminiArgs({
       model: o.model,
       text: o.text && o.kind !== "tech",
-      prompt: o.prompt,
+      prompt: att.prompt,
+      dirs: att.dir ? [att.dir] : [],
       system: env.GEMINI_SYSTEM_MD ? null : sysParts.join("\n\n"),
     });
     const exitCode = await ctx.spawn(args, { bin: o.bin || "gemini", env });
