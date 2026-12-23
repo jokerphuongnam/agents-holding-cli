@@ -10,6 +10,7 @@ import { getProvider } from "./providers/index.mjs";
 import * as S from "./subagent.mjs";
 import * as POL from "./policy.mjs";
 import * as X from "./resilience.mjs";
+import { localStaffContext } from "./staff-context.mjs";
 export function simpleSpawn(cwd, buf, pol = {}) {
   return (args, o = {}) => new Promise((res) => {
     const env0 = { ...(o.env ?? process.env), ...(o.home ? { GROK_HOME: o.home } : {}) }; delete env0.AGENTS_HOLDING_KEY; // staff runs never get server access
@@ -23,12 +24,13 @@ export function simpleSpawn(cwd, buf, pol = {}) {
 export async function runStaff({ home = homedir(), company, role, kind = "text", prompt, system, schema, cwd = process.cwd(), stageModel = null, noTools = false, context = null, files = [], history = null, continue: cont, opt = S.optOn() }) {
   // history is accepted only to be dropped: staff never get the chat history (subagent.mjs).
   let sess = null;
+  const repoCfg = (() => { try { const j = JSON.parse(readFileSync(join(cwd, ".agents", "company.json"), "utf8")); return { ...j, staff: L.flattenStaffs(j.staffs ?? j.staff ?? {}) }; } catch { return {}; } })();
+  const baseCfg = L.loadAgentCfg(home, company), cfg = { ...baseCfg, ...repoCfg, staff: { ...(baseCfg.staff ?? {}), ...(repoCfg.staff ?? {}) } }, text = kind !== "code";
+  if (role) context = [context, localStaffContext(role, cfg.staff[role], cwd)].filter(Boolean).join("\n\n") || null;
   if (opt) { const sl = S.slimBrief(prompt, { cwd, history }); prompt = [sl.text, S.fileRefs([...files, ...sl.files], cwd)].filter(Boolean).join("\n\n");
     ({ system, context } = S.stablePrefix(system, context)); schema = schema ?? S.SUMMARY_SCHEMA; sess = S.sessionFor(home, { company, role, cwd, kind }, prompt, { continue: cont, contextHash: S.contextHash(system, context) }); }
   if (company && role) { const pol = POL.loadPolicy(home, company, role); context = [context, POL.rulesText(pol)].filter(Boolean).join("\n\n"); }
   prompt = POL.redactText(prompt); if (context) context = POL.redactText(context); if (system) system = POL.redactText(system);
-  const repoCfg = (() => { try { const j = JSON.parse(readFileSync(join(cwd, ".agents", "company.json"), "utf8")); return { ...j, staff: L.flattenStaffs(j.staffs ?? j.staff ?? {}) }; } catch { return {}; } })();
-  const baseCfg = L.loadAgentCfg(home, company), cfg = { ...baseCfg, ...repoCfg, staff: { ...(baseCfg.staff ?? {}), ...(repoCfg.staff ?? {}) } }, text = kind !== "code";
   const r = L.resolveAgent({ cfg, text, role, stageModel });
   const logDir = join(home, ".config/agents-holding/logs"); mkdirSync(logDir, { recursive: true });
   const providers = { ...(L.loadGlobalCfg(home).providers ?? {}), ...(cfg.providers ?? {}) };

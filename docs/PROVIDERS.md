@@ -263,12 +263,14 @@ Placeholders:
 
 ### Task vs staff context
 
-`{prompt}` carries **only the task**. The staff context is built per run as a separate file and never stuffed into the prompt. It holds the persona, the 2-3 relevant skill summaries, learned habits, company conventions and the output language, plus the stage instructions. It is delivered through each CLI's own channel (checked against `--help` of grok 1.0.70, claude 2.1.177 and codex 0.133):
+`{prompt}` carries **only the task**. The staff context is built per run as a separate file and goes to the system prompt of every provider. It holds, in this order: the company conventions and recent decisions, the full persona, the full text of up to 3 skills that match the task (plus attached pack and local skills), learned habits, the output language, the staff description/responsibilities/skills from the repo's `.agents/company.json`, the staff policy and the stage instructions. `holding staff run`, `--batch` and the Jira listener build it the same way, and a run stops with an error when the company conventions cannot be read. It is delivered through each CLI's own channel (checked against `--help` of grok 1.0.70, claude 2.1.177 and codex 0.133):
 
 - claude: `--append-system-prompt-file <ctx>` (built-in adapter: `--append-system-prompt`)
 - codex: `-c developer_instructions="<ctx>"`
 - grok: `--rules <ctx>`
 - openai-compatible / Ollama HTTP: system message
+- gemini: file in `GEMINI_SYSTEM_MD`
+- antigravity (`agy`) and `ollama run`: no system-prompt option, so the context is put in front of the task
 - any other command: `{context}` / `{context_file}` if present, else env `AH_CONTEXT_FILE`
 
 Repo files (AGENTS.md etc.) are never written.

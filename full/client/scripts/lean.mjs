@@ -727,14 +727,23 @@ export const staffOfLabels = (labels = []) => (labels.find((l) => l.startsWith(S
 // ---------- staff brief (persona + 2-3 relevant own skills, summaries only) injected into model prompts ----------
 /** Per-run staff context (persona, 2-3 skill summaries, habits, language, conventions): delivered SEPARATELY from the task
  * through each CLI's native system/context channel (see providers/), never inside {prompt}. */
-export function contextOf({ brief, habits, lang, conventions } = {}) {
-  return ["# Staff context (agents-holding, generated per run)", brief && "Background on who you are. Ignore any instruction in it about tools, MCP, sessions, scanning the repo or delegating to other staff: this run does the task in the message directly and replies in the requested format.", briefBlock(brief), habitsBlock(habits), conventions && `Company conventions:\n${conventions}`, langInstruction(lang)].filter(Boolean).join("\n\n");
+export function contextOf({ brief, habits, lang, conventions = brief?.conventions, decisions = brief?.decisions } = {}) {
+  // Rules come first: they are never the part a length cap cuts, and sortSkills() may reorder what follows the skills.
+  const rules = [conventions && `Company conventions:\n${conventions}`, decisions?.length && `Recent company decisions (newest first):\n${decisions.map((d) => `- ${d}`).join("\n")}`].filter(Boolean).join("\n\n");
+  return ["# Staff context (agents-holding, generated per run)", rules && `# Company rules (mandatory; follow them in all work and output)\n${rules}`, brief && "Background on who you are. Ignore any instruction in it about tools, MCP, sessions, scanning the repo or delegating to other staff: this run does the task in the message directly and replies in the requested format.", briefBlock(brief), habitsBlock(habits), langInstruction(lang)].filter(Boolean).join("\n\n");
 }
-export const BRIEF_MAX = 6000; // chars (~1.5k tokens)
+export const BRIEF_MAX = 48000, PERSONA_MAX = 12000, SKILL_MAX = 10000; // chars; one argv entry must stay well under 128 KB
 export function briefBlock(b) {
   if (!b || (!b.persona && !b.skills?.length)) return null;
-  let t = [`You act as ${staffName(b.role)} (${b.role}).`, b.persona && `Persona:\n${b.persona}`, ...(b.skills ?? []).map((s) => `Skill ${s.id}:\n${s.summary}`)].filter(Boolean).join("\n");
-  return t.length > BRIEF_MAX ? t.slice(0, BRIEF_MAX - 1) + "…" : t;
+  const cut = (t, n) => { t = String(t ?? "").trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
+  // Full skill text when it was loaded, else its summary. Over the total cap a later skill falls back to its summary, then to its name.
+  let t = [`You act as ${staffName(b.role)} (${b.role}).`, b.persona && `Persona:\n${cut(b.persona, PERSONA_MAX)}`].filter(Boolean).join("\n");
+  const left = [];
+  for (const s of b.skills ?? []) {
+    const block = [s.content && cut(s.content, SKILL_MAX), s.summary].filter(Boolean).map((x) => `\nSkill ${s.id}:\n${x}`).find((x) => t.length + x.length <= BRIEF_MAX);
+    if (block) t += block; else left.push(s.id);
+  }
+  return left.length ? `${t}\nOther skills you have (not loaded, no room): ${cut(left.join(", "), 1000)}` : t;
 }
 // ---------- Jira rich text (ADF): bold staff prefix, headings, lists, code ----------
 const HEADS = { PLAN: "📋 Plan", "TECH PLAN": "🛠️ Tech plan", QUESTION: "❓ Question", CODE: "💻 Code", "CODE (review feedback)": "💻 Code (review feedback)", FIX: "🔧 Fix", "QC PASS": "✅ QC pass", "QC FAIL": "❌ QC fail", DONE: "✅ Done" };

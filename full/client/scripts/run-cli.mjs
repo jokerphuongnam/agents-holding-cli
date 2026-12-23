@@ -10,7 +10,8 @@ import * as L from "./lean.mjs";
 import { runStaff, runBatch } from "./provider-run.mjs";
 import * as S from "./subagent.mjs";
 import { resolveCompany, localCompanies, fromCwd } from "./company.mjs";
-import { enrichBriefWithPackSkills, enrichBriefWithLocalSkills, packSkillsCover } from "./pack-skills.mjs";
+import { packSkillsCover } from "./pack-skills.mjs";
+import { loadStaffBrief } from "./staff-context.mjs";
 import { readFileSync as readFileSync_AH } from "node:fs";
 import { staffingRecovery } from "./dispatch-errors.mjs";
 const AH_CLIENT_VERSION = (() => { try { return readFileSync_AH(new URL("./VERSION", import.meta.url), "utf8").trim(); } catch { return "0"; } })();
@@ -66,21 +67,20 @@ if (!process.argv.includes("--proceed")) {
     }
   }
 }
+const briefFor = (text) => loadStaffBrief({ mcp, company, role: staff, text, warn: (m) => console.error(`[${staff}] ${m}`) });
 if (flag("--batch")) { const parts = task.split(";;").map((x) => x.trim()).filter(Boolean); let bb;
-  try { bb = await mcp("staff_brief", { company, role: staff, text: parts.join("\n"), max_skills: 2 }); }
-  catch (e) { console.error(`[staff brief unavailable] ${e.message}\nNo staff was dispatched because the private role brief could not be loaded.`); process.exit(5); }
+  try { bb = await briefFor(parts.join("\n")); }
+  catch (e) { console.error(`[staff brief unavailable] ${e.message}\nNo staff was dispatched because the company rules and role brief could not be loaded.`); process.exit(5); }
   let batchRepo;
   try { batchRepo = repoFor(company); } catch (e) { console.error(`[staff dispatch blocked] ${e.message}`); process.exit(6); }
   const rs = await runBatch(parts.map((t) => ({ role: staff, kind: "code", task: t })), { company, cwd: batchRepo, noTools: false, context: L.contextOf({ brief: bb, lang, company, repo: batchRepo }), system: "Use the available tools only when the task requires them; answer the task yourself." });
   rs.forEach((x, n) => console.log(`${n + 1}. ${S.renderShort(x)}`)); process.exit(rs.some((x) => x.status === "blocked") ? 1 : 0); }
 let b;
-try { b = await mcp("staff_brief", { company, role: staff, text: task, max_skills: 2 }); }
+try { b = await briefFor(task); }
 catch (e) {
-  console.error(`[staff brief unavailable] ${e.message}\nNo staff was dispatched because the private role brief could not be loaded.`);
+  console.error(`[staff brief unavailable] ${e.message}\nNo staff was dispatched because the company rules and role brief could not be loaded.`);
   process.exit(5);
 }
-b = enrichBriefWithPackSkills(company, staff, b);
-b = enrichBriefWithLocalSkills(company, staff, b);
 function repoFor(co) {
   const registered = (localCompanies().find((x) => x.company === co)?.repos ?? []).filter(existsSync);
   const requested = opt("--repo");
