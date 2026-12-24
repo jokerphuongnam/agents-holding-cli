@@ -21,7 +21,7 @@ export function simpleSpawn(cwd, buf, pol = {}) {
     ch.on("close", (c, s) => { clearTimeout(t); res(c ?? s); }); ch.on("error", (e) => { buf.err = e.message; clearTimeout(t); res(127); });
   });
 }
-export async function runStaff({ home = homedir(), company, role, kind = "text", prompt, system, schema, cwd = process.cwd(), stageModel = null, noTools = false, context = null, files = [], history = null, continue: cont, opt = S.optOn() }) {
+export async function runStaff({ home = homedir(), company, role, kind = "text", prompt, system, schema, cwd = process.cwd(), stageModel = null, noTools = false, context = null, files = [], attachments = [], history = null, continue: cont, opt = S.optOn() }) {
   // history is accepted only to be dropped: staff never get the chat history (subagent.mjs).
   let sess = null;
   const repoCfg = (() => { try { const j = JSON.parse(readFileSync(join(cwd, ".agents", "company.json"), "utf8")); return { ...j, staff: L.flattenStaffs(j.staffs ?? j.staff ?? {}) }; } catch { return {}; } })();
@@ -41,7 +41,7 @@ export async function runStaff({ home = homedir(), company, role, kind = "text",
     const buf = [], sid = (first && sess?.sid) || randomUUID(), resume = first && !!sess?.resume;
     const ctx = { spawn: simpleSpawn(cwd, buf, { company, role }), stdout: () => Buffer.concat(buf).toString("utf8"), leanHome: c.agent === "grok" ? L.leanGrokHome(home) : null, logDir, log: () => {} };
     let prov = {}, res;
-    try { prov = await getProvider(c.agent, home, { providers }); res = await prov.run({ prompt, system, context, schema, kind, text, cwd, company, role, model: c.model, effort: c.effort, sid, resume, bin: c.bin, noTools }, ctx); }
+    try { prov = await getProvider(c.agent, home, { providers }); res = await prov.run({ prompt, system, context, schema, kind, text, cwd, company, role, model: c.model, effort: c.effort, sid, resume, bin: c.bin, noTools, files: attachments }, ctx); }
     catch (e) { res = { result: {}, exitCode: 1, error: e.message }; }
     // A CLI that only wrote to stderr used to look like an empty answer.
     if (!res.error && res.exitCode && !Object.keys(res.result ?? {}).length) res = { ...res, error: String(buf.err || ctx.stdout().slice(-600) || `${c.agent} exited ${res.exitCode}`).trim().slice(-600) };

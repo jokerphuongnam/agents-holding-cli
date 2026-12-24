@@ -12,6 +12,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { homedir, hostname } from "node:os";
 import { basename, join, resolve } from "node:path";
 import * as L from "./lean.mjs";
+import { attachmentDir, pathsOf } from "./jira-attachments.mjs";
 import { loadStaffBrief, localStaffContext } from "./staff-context.mjs";
 import * as P from "./providers/index.mjs";
 import * as R from "./registry.mjs";
@@ -804,6 +805,7 @@ function spawnGrok(gargs, out, issue, sid, o = {}) {
 
 // ---- lean run: scripts drive the stages, the model only writes text/code (see lean.mjs) ----
 let stageModels = {}; // flow per-stage models of the current run (next_action model/chain[].model), honored by leanModel
+const issueFiles = new Map(); // issue -> local paths of its Jira attachments
 async function leanModel(kind, issue, stage, prompt, role = null, context = null, options = {}) {
   const sid = randomUUID(), out = join(logDir, `run-${Date.now()}.log`), buf = [];
   const text = kind !== "code", schema = kind === "tech" ? L.TECH_SCHEMA : kind === "diagnosis" ? L.QC_DIAGNOSIS_SCHEMA : kind === "qc_review" ? L.QC_REVIEW_SCHEMA : kind === "habits" ? L.HABITS_SCHEMA : text ? L.TEXT_SCHEMA : L.CODE_SCHEMA, system = kind === "tech" ? L.TECH_SYSTEM : kind === "diagnosis" ? L.QC_DIAGNOSIS_SYSTEM : kind === "qc_review" ? L.QC_REVIEW_SYSTEM : kind === "habits" ? L.HABITS_SYSTEM : text ? L.TEXT_SYSTEM : null;
@@ -866,7 +868,7 @@ async function leanModelOnce(kind, issue, stage, prompt, role, context, rsv, { s
     context = [context, `MANAGER ORCHESTRATION CONTRACT: You are ${role}, a manager/lead. Do not implement the task yourself when another staff role is appropriate. Use this provider's native sub-agent mechanism to spawn the next staff/lead, pass only the slim task brief and required paths, wait for the child result, then return a concise orchestration result. Select the child from the company roster/skills and workflow; do not hard-code a provider. If the task requires user communication, delegate to ba-user; for a new plan use po-new; for a plan correction use po-modify; for technical implementation delegate to the appropriate IC; for QC delegate to the configured QC role.`].filter(Boolean).join("\n\n");
   }
   prompt = POL.redactText(prompt); if (context) context = POL.redactText(context);
-  const res = await prov.run({ prompt, system, context, schema, kind, text, cwd: workerCwd, model, effort, sid, bin, company, role }, ctx).catch((e) => ({ result: {}, usage: null, exitCode: 1, error: e.message }));
+  const res = await prov.run({ prompt, system, context, schema, kind, text, cwd: workerCwd, model, effort, sid, bin, company, role, files: kind === "habits" ? [] : issueFiles.get(issue) ?? [] }, ctx).catch((e) => ({ result: {}, usage: null, exitCode: 1, error: e.message }));
   const wall = Date.now() - t0, code = res.exitCode ?? 0;
   if (res.text) appendFileSync(out, res.text); // HTTP providers: keep the answer in the run log too
   const r = res.result, u = res.usage;
@@ -955,6 +957,8 @@ async function leanRunInner(p, na, depth, vis) {
   let iss = { key: issue, summary: na.title ?? "", description: String(na.request ?? "").slice(0, 1500), comments: [] };
   const readKey = opt("--jira-read-as") || process.env.AH_JIRA_READ_AS || issue; // dry replays may read the real issue (GET only)
   if (jira) { try { iss = { key: issue, ...L.compactIssue(await jira.issue(readKey)) }; } catch (e) { log(`lean: Jira read ${readKey} failed (${e.message}); using server title/request`); } }
+  if (iss.attachment) { iss.files = await jira.attachments(iss.attachment, attachmentDir(readKey, { root: repo })); issueFiles.set(issue, pathsOf(iss.files));
+    log(`lean ${issue}: ${pathsOf(iss.files).length}/${iss.files.length} Jira attachment(s) available${iss.files.filter((f) => f.error).map((f) => `; ${f.name}: ${f.error}`).join("")}`); } else issueFiles.delete(issue);
   const fb = L.feedbackOf(na);
   { const userC = [...(iss.comments ?? [])].reverse().find((c) => !/^\[agent-holding\]/.test(String(c.t ?? ""))); // reply language: latest user comment, else the card
     const lang = L.setLang(L.pickLang(L.loadAgentCfg(homedir(), company).lang, userC?.t, `${iss.summary}\n${iss.description ?? ""}`)); if (lang !== "en") log(`lean ${issue}: output language ${lang}`); }

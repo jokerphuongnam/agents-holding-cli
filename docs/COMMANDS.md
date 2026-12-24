@@ -82,7 +82,7 @@ Every command you can use with your key. In chat, type `/holding <command>` (for
 | Command | What it does | Example |
 |---|---|---|
 | `holding jira connect <site> <email>` | Save your Jira token in the Keychain | `holding jira connect me.atlassian.net me@x.com` |
-| `holding jira list \| show KEY \| board` | Read Jira | `holding jira show KAN-12` |
+| `holding jira list \| show KEY \| board` | Read Jira. `show` also downloads the attachments to `.agents/cache/tickets/<KEY>/attachments/` and prints their paths; `--full` prints the whole description and comments | `holding jira show KAN-12 --full` |
 | `holding jira add \| move \| comment ...` | Change Jira cards | `holding jira move KAN-12 Done` |
 | `holding jira attach <KEY> <file...>` | Attach local files to an issue | `holding jira attach KAN-12 shot.png` |
 | `holding listener start\|stop\|status\|logs` | The Jira Listener | `holding listener status` |
