@@ -5,7 +5,7 @@ import "./kc-guard.mjs"; // pin keychain calls to the real login keychain (never
 // Moves/comments are real user actions. Install / company create never require Jira auth.
 //   jira connect [--switch] | status | logout
 //   jira list [column] | show KEY | board | add "title" [desc] | move KEY <column> | comment KEY "text"
-//   --project KEY picks the board when this repo (or the registry) has several.
+//   --project KEY picks the board; --account ID and --site URL select from the Atlassian account pool without switching active.
 import { readFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -165,10 +165,16 @@ async function serverUsage(company, issue) { // tokens per task from the server 
 }
 
 export async function main(argv, { home = homedir(), cwd = process.cwd(), fetchFn = fetch, token, out = console.log, auth } = {}) {
-  const a = [...argv]; let project = null; const i = a.indexOf("--project"); if (i >= 0) { project = a[i + 1]; a.splice(i, 2); }
+  const a = [...argv];
+  const takeOpt = (flag) => { const idx = a.indexOf(flag); if (idx < 0) return null; const val = a[idx + 1] ?? null; a.splice(idx, 2); return val; };
+  const project = takeOpt("--project");
+  const account = takeOpt("--account");
+  const rawSite = takeOpt("--site");
+  const site = rawSite ? (/^https?:\/\//i.test(rawSite.trim()) ? rawSite.trim().replace(/\/+$/, "") : `https://${rawSite.trim().replace(/\/+$/, "")}`) : null;
+  const companyArg = takeOpt("--company") ?? (() => { const idx = process.argv.indexOf("--company"); return idx >= 0 ? process.argv[idx + 1] : null; })();
   const cmd = a.shift();
   const keyOf = (k) => String(k ?? "").toUpperCase();
-  const b = () => pickBoard(loadReg(home) ?? { projects: [] }, cwd, project, (() => { const i = process.argv.indexOf("--company"); return i >= 0 ? process.argv[i + 1] : null; })());
+  const b = () => pickBoard(loadReg(home) ?? { projects: [] }, cwd, project, companyArg);
   let req, access;
   if (token) {
     // Unit-test / injected token path (Basic against site in jira.json or placeholder).
@@ -178,7 +184,9 @@ export async function main(argv, { home = homedir(), cwd = process.cwd(), fetchF
   } else {
     // Lazy: OAuth (or API-token fallback). Opens the browser only when nothing is stored yet.
     const board = b();
-    const A = auth ?? await (await import("./attach.mjs")).atlassian(home, { site: board.site });
+    const resolvedSite = site || board.site || null;
+    const selector = { ...(account ? { account } : {}), ...(resolvedSite ? { site: resolvedSite } : {}) };
+    const A = auth ?? await (await import("./attach.mjs")).atlassian(home, selector);
     req = client(A, fetchFn); access = A;
   }
   switch (cmd) {
