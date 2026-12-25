@@ -7,7 +7,7 @@ const a = process.argv.slice(2), cmd = a.shift(), role = a.shift() ?? "*", compa
 if (!company) { console.error("no company: run inside a company repo or pass AH_COMPANY"); process.exit(2); }
 const target = role === "*" ? "*" : role;
 const read = (r = target) => P.loadPolicy(homedir(), company, r === "*" ? "company" : r);
-const save = (r, p) => P.savePolicy(homedir(), company, r === "*" ? "*" : r, p, { company: { local_only: true } });
+const save = (r, p) => P.savePolicy(homedir(), company, r === "*" ? "company" : r, p, { company: { local_only: true } });
 const show = (r) => console.log(P.rulesText(read(r)));
 if (cmd === "show") { show(target); process.exit(0); }
 if (cmd === "sync") { console.log(`permission policy is local-only for ${company}/${target}; no server sync performed`); process.exit(0); }
