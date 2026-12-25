@@ -186,8 +186,50 @@ export async function main(argv, { home = homedir(), cwd = process.cwd(), fetchF
     const board = b();
     const resolvedSite = site || board.site || null;
     const selector = { ...(account ? { account } : {}), ...(resolvedSite ? { site: resolvedSite } : {}) };
-    const A = auth ?? await (await import("./attach.mjs")).atlassian(home, selector);
-    req = client(A, fetchFn); access = A;
+    const attachMod = await import("./attach.mjs");
+    const A = auth ?? await attachMod.atlassian(home, selector);
+    access = A;
+    if (auth || account) {
+      req = client(A, fetchFn);
+    } else {
+      // Auto-fallback across all connected Atlassian accounts & sites in the pool when a project/issue isn't found on the active account.
+      let pinned = client(A, fetchFn);
+      let pinnedKey = `${A.account ?? ""}|${A.cloud_id ?? A.site ?? ""}`;
+      let poolExhausted = false;
+      req = async (m, path, body) => {
+        try {
+          return await pinned(m, path, body);
+        } catch (firstErr) {
+          const msg = String(firstErr?.message ?? "");
+          const retryable = /-> (?:400|401|403|404)\b/.test(msg);
+          if (!retryable || poolExhausted) throw firstErr;
+          poolExhausted = true;
+          const O = await import("./oauth.mjs");
+          const rows = O.accounts("atlassian");
+          const tried = new Set([pinnedKey]);
+          for (const row of rows) {
+            const sites = (row.resources?.length ? row.resources.map((r) => r.url) : [undefined]).filter((u, idx, arr) => arr.indexOf(u) === idx);
+            for (const candidateSite of sites) {
+              if (site && candidateSite && candidateSite.replace(/\/+$/, "") !== site) continue;
+              const cand = await attachMod.atlassianToken(home, { account: row.account, ...(candidateSite ? { site: candidateSite } : {}) }).catch(() => null);
+              if (!cand?.auth) continue;
+              const ck = `${cand.account ?? row.account ?? ""}|${cand.cloud_id ?? cand.site ?? ""}`;
+              if (tried.has(ck)) continue;
+              tried.add(ck);
+              const candClient = client(cand, fetchFn);
+              try {
+                const res = await candClient(m, path, body);
+                pinned = candClient;
+                pinnedKey = ck;
+                access = cand;
+                return res;
+              } catch {}
+            }
+          }
+          throw firstErr;
+        }
+      };
+    }
   }
   switch (cmd) {
     case "columns": {
